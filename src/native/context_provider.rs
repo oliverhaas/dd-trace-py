@@ -17,6 +17,7 @@ use pyo3::{
 
 use crate::contextvar::{contextvar_get, contextvar_new, safe_contextvar_set};
 use crate::event_hub;
+use crate::py_lock::with_ref;
 use crate::span::SpanData;
 
 // The active context/span is tracked in a single process-wide `ContextVar`,
@@ -253,22 +254,23 @@ impl DefaultContextProvider {
             // PERF: read `duration`, `_parent`, and `_parent_context` straight
             // off the native SpanData fields in one borrow -- avoids three
             // Python attribute lookups per ancestor hop.
-            let (parent, parent_context) = {
-                let Ok(sd) = current.cast::<SpanData>() else {
-                    break; // not a Span (e.g. None) -- stop walking parents
-                };
-                let sd = sd.borrow();
-                if sd.duration.is_none() {
-                    break; // unfinished span -- stop walking parents
-                }
-                (
-                    sd._parent.as_ref().map(|p| p.bind(py).clone()),
-                    sd._parent_context.as_ref().map(|c| c.bind(py).clone()),
-                )
+            let Ok(sd) = current.cast::<SpanData>() else {
+                break; // not a Span (e.g. None) -- stop walking parents
+            };
+            let finished = with_ref(sd, |sd| {
+                sd.duration.is_some().then(|| {
+                    (
+                        sd._parent.as_ref().map(|p| p.bind(py).clone()),
+                        sd._parent_context.as_ref().map(|c| c.bind(py).clone()),
+                    )
+                })
+            })?;
+            let Some((parent, parent_context)) = finished else {
+                break; // unfinished span -- stop walking parents
             };
             if parent.is_none() {
                 if let Some(parent_context) = parent_context {
-                    if parent_context.borrow().reactivate {
+                    if with_ref(&parent_context, |c| c.reactivate)? {
                         let parent_context = parent_context.into_any();
                         call_activate(slf, py, Some(parent_context.clone()))?;
                         return Ok(Some(parent_context.unbind()));
