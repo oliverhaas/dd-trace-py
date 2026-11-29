@@ -113,6 +113,8 @@ DOWNLOAD_INITIAL_DELAY = float(os.getenv("DD_DOWNLOAD_INITIAL_DELAY", "1.0"))
 DOWNLOAD_MAX_DELAY = float(os.getenv("DD_DOWNLOAD_MAX_DELAY", "120"))
 
 IS_PYSTON = hasattr(sys, "pyston_version_info")
+# Free-threaded CPython build (3.13t and later).
+IS_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 IS_EDITABLE = False  # Set to True if the package is being installed in editable mode
 
 NATIVE_CRATE = HERE / "src" / "native"
@@ -1876,14 +1878,16 @@ if not IS_PYSTON:
         memalloc_cmake_args = []
         if os.environ.get("DD_PROFILING_MEMALLOC_ASSERT_ON_REENTRY", "0") not in ("0", ""):
             memalloc_cmake_args.append("-DMEMALLOC_ASSERT_ON_REENTRY=ON")
-        ext_modules.append(
-            CMakeExtension(
-                "ddtrace.profiling.collector._memalloc",
-                source_dir=MEMALLOC_DIR,
-                cmake_args=memalloc_cmake_args,
-                optional=False,
+        # _memalloc_frame.h has #error on free-threaded builds; memalloc.py tolerates the missing module.
+        if not IS_FREE_THREADED:
+            ext_modules.append(
+                CMakeExtension(
+                    "ddtrace.profiling.collector._memalloc",
+                    source_dir=MEMALLOC_DIR,
+                    cmake_args=memalloc_cmake_args,
+                    optional=False,
+                )
             )
-        )
 
         ext_modules.append(
             CMakeExtension(
