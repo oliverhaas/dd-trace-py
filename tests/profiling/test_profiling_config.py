@@ -7,6 +7,25 @@ import pytest
 from ddtrace.internal.settings.profiling import ProfilingConfig
 
 
+@pytest.mark.subprocess(env=dict(DD_PROFILING_ENABLED="true"), out="OK\n", err=None)
+def test_free_threaded_build_is_unsupported() -> None:
+    import sys
+    import sysconfig
+
+    get_config_var = sysconfig.get_config_var
+    sysconfig.get_config_var = lambda name: 1 if name == "Py_GIL_DISABLED" else get_config_var(name)
+    sys.modules.pop("ddtrace.internal.settings.profiling", None)
+
+    from ddtrace.internal.settings import profiling
+
+    assert profiling.platform_unsupported_msg == "profiling is not yet supported on free-threaded builds"
+    assert not profiling.config.enabled
+    assert not profiling.config.install
+    assert not profiling.config.remote_config_experiment
+
+    print("OK")
+
+
 class TestMaxFramesConfig:
     def test_default(self) -> None:
         assert ProfilingConfig().max_frames == 64

@@ -1,3 +1,4 @@
+# cython: freethreading_compatible=True
 from cpython cimport *
 from cpython.bytearray cimport PyByteArray_CheckExact
 from libc cimport stdint
@@ -512,8 +513,12 @@ cdef class MsgpackEncoderBase(BufferedEncoder):
         if L == 0:
             return 0
 
-        if trace[0].context is not None and trace[0].context.dd_origin is not None:
-            dd_origin = self.get_dd_origin_ref(trace[0].context.dd_origin)
+        # The reference keeps the string alive while the spans are packed.
+        # Another thread can replace the origin of the context in the meantime.
+        context = trace[0].context
+        origin = context.dd_origin if context is not None else None
+        if origin is not None:
+            dd_origin = self.get_dd_origin_ref(origin)
 
         # PERF: _trace_id_64bits is a computed property, cache/convert once for all spans
         try:

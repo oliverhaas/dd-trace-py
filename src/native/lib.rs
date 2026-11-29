@@ -23,6 +23,7 @@ mod log;
 mod otel_thread_ctx;
 mod packages;
 mod process_metrics;
+mod py_lock;
 mod py_string;
 mod rand;
 mod rc_shm;

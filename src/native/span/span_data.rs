@@ -11,6 +11,7 @@ use pyo3::{
 use super::attributes::{AttrKey, AttributeMap, AttributeValue};
 use crate::context::Context;
 use crate::ddtrace_utils::flatten_key_value_vec as flatten_key_value_vec_fn;
+use crate::py_lock::{del_item_ignoring_missing, dict_snapshot, with_mut, with_ref};
 use crate::py_string::{PyBackedString, PyTraceData};
 use libdd_trace_utils::span::{
     v04::{
@@ -98,6 +99,25 @@ impl SpanData {
         self.trace_id = id;
         self._trace_id_py = None;
     }
+
+    /// Return the meta_struct dict, creating it on first use. Dict operations run
+    /// after the borrow ends.
+    fn meta_struct_dict<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        with_mut(slf, |s| {
+            s.meta_struct
+                .get_or_insert_with(|| PyDict::new(py).unbind())
+                .bind(py)
+                .clone()
+        })
+    }
+
+    fn existing_meta_struct_dict<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = slf.py();
+        with_ref(slf, |s| s.meta_struct.as_ref().map(|d| d.bind(py).clone()))
+    }
 }
 
 const HTTP_STATUS_CODE_KEY: &str = "http.status_code";
@@ -169,33 +189,34 @@ fn set_default_attribute(
     key: &Bound<'_, PyAny>,
     value: &Bound<'_, PyAny>,
     excluded_keys: Option<&[&str]>,
-) {
+) -> PyResult<()> {
     let Ok(key_str) = key.cast::<PyString>() else {
-        return;
+        return Ok(());
     };
     let Ok(key_text) = key_str.to_str() else {
-        return;
+        return Ok(());
     };
     if excluded_keys.is_some_and(|keys| keys.contains(&key_text)) {
-        return;
+        return Ok(());
     }
-    if slf.borrow().attributes.contains_key(key_text) {
-        return;
+    if with_ref(slf, |span| span.attributes.contains_key(key_text))? {
+        return Ok(());
     }
     if let Some((attr_key, attr_value)) = extract_attribute(key, value) {
         // Re-entrant coercion may have inserted the key after the check above; if so,
         // `attr_value` is discarded rather than stored. A discarded str subclass can run
         // Python finalization when its last reference is dropped, so release the SpanData
         // borrow before dropping it (same hazard as the `replaced` value in `set_attribute`).
-        let discarded = match slf.borrow_mut().attributes.entry(attr_key) {
+        let discarded = with_mut(slf, |span| match span.attributes.entry(attr_key) {
             std::collections::hash_map::Entry::Occupied(_) => Some(attr_value),
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(attr_value);
                 None
             }
-        };
+        })?;
         drop(discarded);
     }
+    Ok(())
 }
 
 #[pyo3::pymethods]
@@ -235,17 +256,19 @@ impl SpanData {
         args: &Bound<'p, PyTuple>,
         kwargs: Option<&Bound<'p, PyDict>>,
     ) -> PyResult<Self> {
-        let mut span = Self::default();
-        span.set_name(name);
+        let mut span = Self {
+            name: extract_backed_string_or_default(name),
+            ..Self::default()
+        };
         match service {
-            Some(obj) => span.set_service(obj),
+            Some(obj) => span.service = extract_backed_string_or_none(obj),
             // Directly set py_none to avoid creating a bound None and going through extraction
             None => span.service = PyBackedString::py_none(py),
         }
         // Set resource to the provided value, or default to name if None
         // Use clone_ref for efficient refcount increment with Python token
         match resource {
-            Some(obj) => span.set_resource(obj),
+            Some(obj) => span.resource = extract_backed_string_or_default(obj),
             None => span.resource = span.name.clone_ref(py),
         }
         span.span_type = span_type
@@ -327,150 +350,175 @@ impl SpanData {
 
     #[getter]
     #[inline(always)]
-    fn get_name<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+    fn get_name<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         // Use as_py to handle both stored (zero-copy) and static (interned) strings
-        self.name.as_py(py)
+        with_ref(slf, |s| s.name.as_py(slf.py()))
     }
 
     #[setter]
     #[inline(always)]
-    fn set_name(&mut self, name: &Bound<'_, PyAny>) {
-        self.name = extract_backed_string_or_default(name);
+    fn set_name(slf: &Bound<'_, Self>, name: &Bound<'_, PyAny>) -> PyResult<()> {
+        let name = extract_backed_string_or_default(name);
+        // Replaced strings are dropped after the borrow ends, as in set_attribute.
+        with_mut(slf, |s| std::mem::replace(&mut s.name, name)).map(drop)
     }
 
     #[getter]
     #[inline(always)]
-    fn get_service<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+    fn get_service<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = slf.py();
         // Return None for Python None, otherwise return the string (stored or interned)
-        if self.service.is_py_none(py) {
-            None
-        } else {
-            Some(self.service.as_py(py))
-        }
+        with_ref(slf, |s| {
+            if s.service.is_py_none(py) {
+                None
+            } else {
+                Some(s.service.as_py(py))
+            }
+        })
     }
 
     #[setter]
     #[inline(always)]
-    fn set_service(&mut self, service: &Bound<'_, PyAny>) {
-        self.service = extract_backed_string_or_none(service);
+    fn set_service(slf: &Bound<'_, Self>, service: &Bound<'_, PyAny>) -> PyResult<()> {
+        let service = extract_backed_string_or_none(service);
+        with_mut(slf, |s| std::mem::replace(&mut s.service, service)).map(drop)
     }
 
     #[getter]
     #[inline(always)]
-    fn get_resource<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+    fn get_resource<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         // Use as_py to handle both stored (zero-copy) and static (interned) strings
-        self.resource.as_py(py)
+        with_ref(slf, |s| s.resource.as_py(slf.py()))
     }
 
     #[setter]
     #[inline(always)]
-    fn set_resource(&mut self, resource: &Bound<'_, PyAny>) {
-        self.resource = extract_backed_string_or_default(resource);
+    fn set_resource(slf: &Bound<'_, Self>, resource: &Bound<'_, PyAny>) -> PyResult<()> {
+        let resource = extract_backed_string_or_default(resource);
+        with_mut(slf, |s| std::mem::replace(&mut s.resource, resource)).map(drop)
     }
 
     #[getter]
     #[inline(always)]
-    fn get_span_type<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
-        if self.span_type.is_py_none(py) {
-            None
-        } else {
-            Some(self.span_type.as_py(py))
-        }
+    fn get_span_type<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            if s.span_type.is_py_none(py) {
+                None
+            } else {
+                Some(s.span_type.as_py(py))
+            }
+        })
     }
 
     #[setter]
     #[inline(always)]
-    fn set_span_type(&mut self, span_type: &Bound<'_, PyAny>) {
-        self.span_type = extract_backed_string_or_none(span_type);
+    fn set_span_type(slf: &Bound<'_, Self>, span_type: &Bound<'_, PyAny>) -> PyResult<()> {
+        let span_type = extract_backed_string_or_none(span_type);
+        with_mut(slf, |s| std::mem::replace(&mut s.span_type, span_type)).map(drop)
     }
 
     // start_ns property (maps to self.start)
     #[getter]
     #[inline(always)]
-    fn get_start_ns(&self) -> i64 {
-        self.start
+    fn get_start_ns(slf: &Bound<'_, Self>) -> PyResult<i64> {
+        with_ref(slf, |s| s.start)
     }
 
     #[setter]
     #[inline(always)]
-    fn set_start_ns(&mut self, value: &Bound<'_, PyAny>) {
-        self.start = extract_i64_or_default(value);
+    fn set_start_ns(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let start = extract_i64_or_default(value);
+        with_mut(slf, |s| s.start = start)
     }
 
     // duration_ns property (maps to self.duration)
     // Returns None if duration is not set, else returns the value
     #[getter]
     #[inline(always)]
-    fn get_duration_ns(&self) -> Option<i64> {
-        self.duration
+    fn get_duration_ns(slf: &Bound<'_, Self>) -> PyResult<Option<i64>> {
+        with_ref(slf, |s| s.duration)
     }
 
     #[setter]
     #[inline(always)]
-    fn set_duration_ns(&mut self, value: Option<&Bound<'_, PyAny>>) {
-        self.duration = value.and_then(|obj| {
+    fn set_duration_ns(slf: &Bound<'_, Self>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let duration = value.and_then(|obj| {
             obj.extract::<i64>()
                 .or_else(|_| obj.extract::<f64>().map(|f| f as i64))
                 .ok()
         });
+        with_mut(slf, |s| s.duration = duration)
     }
 
     // error property
     #[getter]
     #[inline(always)]
-    fn get_error(&self) -> i32 {
-        self.error
+    fn get_error(slf: &Bound<'_, Self>) -> PyResult<i32> {
+        with_ref(slf, |s| s.error)
     }
 
     #[setter]
     #[inline(always)]
-    fn set_error(&mut self, value: &Bound<'_, PyAny>) {
-        self.error = extract_i32_or_default(value);
+    fn set_error(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let error = extract_i32_or_default(value);
+        with_mut(slf, |s| s.error = error)
     }
 
     // span_id property
     #[getter]
     #[inline(always)]
-    fn get_span_id(&self) -> u64 {
-        self.span_id
+    fn get_span_id(slf: &Bound<'_, Self>) -> PyResult<u64> {
+        with_ref(slf, |s| s.span_id)
     }
 
     #[setter]
     #[inline(always)]
-    fn set_span_id(&mut self, value: &Bound<'_, PyAny>) {
+    fn set_span_id(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         // Extract u64, silently ignore invalid types (keep existing value)
-        if let Ok(id) = value.extract::<u64>() {
-            self.span_id = id;
+        match value.extract::<u64>() {
+            Ok(id) => with_mut(slf, |s| s.span_id = id),
+            Err(_) => Ok(()),
         }
     }
 
     // trace_id property - returns the stored trace_id as-is
     #[getter]
     #[inline(always)]
-    fn get_trace_id<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyAny> {
+    fn get_trace_id<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
         // Lazy-init: create the Python int on first read, reuse on subsequent reads.
         // Invalidated (set to None) on every write to trace_id.
         // trace_id is always the source of truth; _trace_id_py is purely a Python-side cache.
-        if self._trace_id_py.is_none() {
-            let val = self.trace_id;
-            // SAFETY: u128 can always be converted to a Python int
-            self._trace_id_py = Some(
-                val.into_pyobject(py)
-                    .expect("u128 into_pyobject")
-                    .into_any()
-                    .unbind(),
-            );
-        }
-        // SAFETY: guaranteed Some above
-        self._trace_id_py.as_ref().unwrap().bind(py).clone()
+        with_mut(slf, |s| {
+            if s._trace_id_py.is_none() {
+                let val = s.trace_id;
+                // SAFETY: u128 can always be converted to a Python int
+                s._trace_id_py = Some(
+                    val.into_pyobject(py)
+                        .expect("u128 into_pyobject")
+                        .into_any()
+                        .unbind(),
+                );
+            }
+            // SAFETY: guaranteed Some above
+            s._trace_id_py.as_ref().unwrap().bind(py).clone()
+        })
     }
 
     #[setter]
     #[inline(always)]
-    fn set_trace_id(&mut self, value: &Bound<'_, PyAny>) {
+    fn set_trace_id(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         // Extract u128, silently ignore invalid types (keep existing value)
-        if let Ok(id) = value.extract::<u128>() {
-            self.set_trace_id_native(id);
+        match value.extract::<u128>() {
+            Ok(id) => with_mut(slf, |s| {
+                // Taken out first, so that the cached object is dropped after the borrow.
+                let cached = s._trace_id_py.take();
+                s.set_trace_id_native(id);
+                cached
+            })
+            .map(drop),
+            Err(_) => Ok(()),
         }
     }
 
@@ -478,235 +526,242 @@ impl SpanData {
     #[getter]
     #[inline(always)]
     #[allow(non_snake_case)]
-    fn get__trace_id_64bits(&self) -> u64 {
-        (self.trace_id & 0xFFFF_FFFF_FFFF_FFFF) as u64
+    fn get__trace_id_64bits(slf: &Bound<'_, Self>) -> PyResult<u64> {
+        with_ref(slf, |s| (s.trace_id & 0xFFFF_FFFF_FFFF_FFFF) as u64)
     }
 
     // finished property (native for performance - avoids Python property hop)
     #[getter]
     #[inline(always)]
-    fn get_finished(&self) -> bool {
-        self.duration.is_some()
+    fn get_finished(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        with_ref(slf, |s| s.duration.is_some())
     }
 
     // start property - converts start (nanoseconds) to seconds
     #[getter]
     #[inline(always)]
-    fn get_start(&self) -> f64 {
-        self.start as f64 / 1e9
+    fn get_start(slf: &Bound<'_, Self>) -> PyResult<f64> {
+        with_ref(slf, |s| s.start as f64 / 1e9)
     }
 
     #[setter]
     #[inline(always)]
-    fn set_start(&mut self, value: &Bound<'_, PyAny>) {
+    fn set_start(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         // Convert seconds to nanoseconds
-        self.start = value
+        let start = value
             .extract::<f64>()
             .map(|s| (s * 1e9) as i64)
             .or_else(|_| value.extract::<i64>().map(|s| s * 1_000_000_000))
             .unwrap_or(0);
+        with_mut(slf, |s| s.start = start)
     }
 
     // duration property - converts duration (nanoseconds) to seconds
     // Returns None if duration is not set, else returns seconds as f64
     #[getter]
     #[inline(always)]
-    fn get_duration(&self) -> Option<f64> {
-        self.duration.map(|d| d as f64 / 1e9)
+    fn get_duration(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_ref(slf, |s| s.duration.map(|d| d as f64 / 1e9))
     }
 
     #[setter]
     #[inline(always)]
-    fn set_duration(&mut self, value: &Bound<'_, PyAny>) {
+    fn set_duration(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         // Convert seconds to nanoseconds
-        self.duration = value
+        let duration = value
             .extract::<f64>()
             .map(|s| (s * 1e9) as i64)
             .or_else(|_| value.extract::<i64>().map(|s| s * 1_000_000_000))
             .ok();
+        with_mut(slf, |s| s.duration = duration)
     }
 
     // parent_id property
     // Returns None if parent_id is 0 (no parent), else returns the value
     #[getter]
     #[inline(always)]
-    fn get_parent_id(&self) -> Option<u64> {
-        if self.parent_id == 0 {
-            None
-        } else {
-            Some(self.parent_id)
-        }
+    fn get_parent_id(slf: &Bound<'_, Self>) -> PyResult<Option<u64>> {
+        with_ref(slf, |s| (s.parent_id != 0).then_some(s.parent_id))
     }
 
     #[setter]
     #[inline(always)]
-    fn set_parent_id(&mut self, value: Option<&Bound<'_, PyAny>>) {
-        self.parent_id = match value {
+    fn set_parent_id(slf: &Bound<'_, Self>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        // None clears the parent; an invalid value keeps the existing one.
+        let parent_id = match value {
             None => 0,
-            Some(obj) => obj.extract::<u64>().unwrap_or(self.parent_id),
+            Some(obj) => match obj.extract::<u64>() {
+                Ok(id) => id,
+                Err(_) => return Ok(()),
+            },
         };
+        with_mut(slf, |s| s.parent_id = parent_id)
     }
 
     // _span_api property
     #[getter(_span_api)]
     #[inline(always)]
-    fn get_span_api<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
-        self.span_api.as_py(py)
+    fn get_span_api<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        with_ref(slf, |s| s.span_api.as_py(slf.py()))
     }
 
     #[setter(_span_api)]
     #[inline(always)]
-    fn set_span_api(&mut self, value: &Bound<'_, PyAny>) {
-        self.span_api = extract_backed_string_or_default(value);
+    fn set_span_api(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let span_api = extract_backed_string_or_default(value);
+        with_mut(slf, |s| std::mem::replace(&mut s.span_api, span_api)).map(drop)
     }
 
     // _parent property — the parent Span, or None for a root span.
     #[getter(_parent)]
     #[inline(always)]
-    fn get_parent<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
-        self._parent.as_ref().map(|p| p.bind(py).clone())
+    fn get_parent<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = slf.py();
+        with_ref(slf, |s| s._parent.as_ref().map(|p| p.bind(py).clone()))
     }
 
     #[setter(_parent)]
     #[inline(always)]
-    fn set_parent(&mut self, value: &Bound<'_, PyAny>) {
+    fn set_parent(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         // None → no parent; any other value is stored as-is.
-        self._parent = if value.is_none() {
+        let value = if value.is_none() {
             None
         } else {
             Some(value.clone().unbind())
         };
+        with_mut(slf, |s| std::mem::replace(&mut s._parent, value)).map(drop)
     }
 
     // _local_root property — the local root Span, or self when this is the root.
     #[getter(_local_root)]
     #[inline(always)]
-    fn get_local_root<'py>(slf: &Bound<'py, Self>) -> Bound<'py, SpanData> {
-        slf.borrow()
-            ._local_root
-            .as_ref()
-            .map(|span| span.bind(slf.py()).clone())
-            .unwrap_or_else(|| slf.clone())
+    fn get_local_root<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, SpanData>> {
+        let py = slf.py();
+        let root = with_ref(slf, |s| {
+            s._local_root.as_ref().map(|span| span.clone_ref(py))
+        })?;
+        Ok(root
+            .map(|span| span.into_bound(py))
+            .unwrap_or_else(|| slf.clone()))
     }
 
     #[setter(_local_root)]
     #[inline(always)]
-    fn set_local_root(slf: &Bound<'_, Self>, value: Option<&Bound<'_, SpanData>>) {
+    fn set_local_root(slf: &Bound<'_, Self>, value: Option<&Bound<'_, SpanData>>) -> PyResult<()> {
         let value = value
             .and_then(|value| (!value.as_any().is(slf.as_any())).then(|| value.clone().unbind()));
         // Releasing the borrow before the replaced reference is dropped avoids
         // a re-entrant finalizer observing an active mutable SpanData borrow.
-        let replaced = {
-            let mut this = slf.borrow_mut();
-            std::mem::replace(&mut this._local_root, value)
-        };
-        drop(replaced);
+        with_mut(slf, |this| std::mem::replace(&mut this._local_root, value)).map(drop)
     }
 
     #[deleter(_local_root)]
     #[inline(always)]
-    fn del_local_root(slf: &Bound<'_, Self>) {
-        let replaced = {
-            let mut this = slf.borrow_mut();
-            std::mem::take(&mut this._local_root)
-        };
-        drop(replaced);
+    fn del_local_root(slf: &Bound<'_, Self>) -> PyResult<()> {
+        with_mut(slf, |this| std::mem::take(&mut this._local_root)).map(drop)
     }
 
     // _service_entry_span property — the service entry Span, or self when this is it.
     #[getter(_service_entry_span)]
     #[inline(always)]
-    fn get_service_entry_span<'py>(slf: &Bound<'py, Self>) -> Bound<'py, SpanData> {
-        slf.borrow()
-            ._service_entry_span
-            .as_ref()
-            .map(|span| span.bind(slf.py()).clone())
-            .unwrap_or_else(|| slf.clone())
+    fn get_service_entry_span<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, SpanData>> {
+        let py = slf.py();
+        let entry = with_ref(slf, |s| {
+            s._service_entry_span
+                .as_ref()
+                .map(|span| span.clone_ref(py))
+        })?;
+        Ok(entry
+            .map(|span| span.into_bound(py))
+            .unwrap_or_else(|| slf.clone()))
     }
 
     #[setter(_service_entry_span)]
     #[inline(always)]
-    fn set_service_entry_span(slf: &Bound<'_, Self>, value: Option<&Bound<'_, SpanData>>) {
+    fn set_service_entry_span(
+        slf: &Bound<'_, Self>,
+        value: Option<&Bound<'_, SpanData>>,
+    ) -> PyResult<()> {
         let value = value
             .and_then(|value| (!value.as_any().is(slf.as_any())).then(|| value.clone().unbind()));
         // See set_local_root: dropping a Python reference can invoke arbitrary
         // Python finalizers, so it must happen after releasing the native borrow.
-        let replaced = {
-            let mut this = slf.borrow_mut();
+        with_mut(slf, |this| {
             std::mem::replace(&mut this._service_entry_span, value)
-        };
-        drop(replaced);
+        })
+        .map(drop)
     }
 
     #[deleter(_service_entry_span)]
     #[inline(always)]
-    fn del_service_entry_span(slf: &Bound<'_, Self>) {
-        let replaced = {
-            let mut this = slf.borrow_mut();
-            std::mem::take(&mut this._service_entry_span)
-        };
-        drop(replaced);
+    fn del_service_entry_span(slf: &Bound<'_, Self>) -> PyResult<()> {
+        with_mut(slf, |this| std::mem::take(&mut this._service_entry_span)).map(drop)
     }
 
     /// Attach a newly-created child span and derive its local-root and
     /// same-service entry relationships in one native operation.
-    fn _inherit_from_parent(slf: &Bound<'_, Self>, parent: &Bound<'_, SpanData>) {
+    fn _inherit_from_parent(slf: &Bound<'_, Self>, parent: &Bound<'_, SpanData>) -> PyResult<()> {
         if parent.is(slf) {
-            return;
+            return Ok(());
         }
 
         let py = slf.py();
         let parent_ref = parent.clone().unbind().into_any();
         let parent_span_ref = parent.clone().unbind();
-        let (inherits_service_entry, local_root, service_entry_span) = {
-            let child = slf.borrow();
-            let parent = parent.borrow();
-            (
-                parent.service == child.service,
-                parent
-                    ._local_root
-                    .as_ref()
-                    .map(|span| span.clone_ref(py))
-                    .unwrap_or_else(|| parent_span_ref.clone_ref(py)),
-                parent
-                    ._service_entry_span
-                    .as_ref()
-                    .map(|span| span.clone_ref(py))
-                    .unwrap_or_else(|| parent_span_ref.clone_ref(py)),
-            )
-        };
+        // Read the child, then the parent, one borrow at a time: py_lock does not nest borrows
+        // of different objects.
+        let child_service = with_ref(slf, |child| child.service.clone_ref(py))?;
+        let (inherits_service_entry, local_root, service_entry_span) =
+            with_ref(parent, |parent| {
+                (
+                    parent.service == child_service,
+                    parent
+                        ._local_root
+                        .as_ref()
+                        .map(|span| span.clone_ref(py))
+                        .unwrap_or_else(|| parent_span_ref.clone_ref(py)),
+                    parent
+                        ._service_entry_span
+                        .as_ref()
+                        .map(|span| span.clone_ref(py))
+                        .unwrap_or_else(|| parent_span_ref.clone_ref(py)),
+                )
+            })?;
         let service_entry_span = inherits_service_entry.then_some(service_entry_span);
 
-        let replaced = {
-            let mut child = slf.borrow_mut();
+        let replaced = with_mut(slf, |child| {
             let old_parent = child._parent.replace(parent_ref);
             let old_local_root = child._local_root.replace(local_root);
             let old_service_entry_span =
                 std::mem::replace(&mut child._service_entry_span, service_entry_span);
             (old_parent, old_local_root, old_service_entry_span)
-        };
+        })?;
         drop(replaced);
+        Ok(())
     }
 
     // _parent_context property — the parent Context, or None.
     #[getter(_parent_context)]
     #[inline(always)]
     fn get_parent_context<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> Option<Bound<'py, crate::context::Context>> {
-        self._parent_context.as_ref().map(|c| c.bind(py).clone())
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<Option<Bound<'py, crate::context::Context>>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            s._parent_context.as_ref().map(|c| c.bind(py).clone())
+        })
     }
 
     #[setter(_parent_context)]
     #[inline(always)]
-    fn set_parent_context(&mut self, value: &Bound<'_, PyAny>) {
-        self._parent_context = if value.is_none() {
+    fn set_parent_context(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let value = if value.is_none() {
             None
         } else {
             // Silently ignore non-Context values, matching other setters' defensive style.
             value.extract::<Py<crate::context::Context>>().ok()
         };
+        with_mut(slf, |s| std::mem::replace(&mut s._parent_context, value)).map(drop)
     }
 
     /// The trace context for this span.
@@ -723,15 +778,20 @@ impl SpanData {
     pub(crate) fn get_context<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, Context>> {
         let py = slf.py();
 
-        let this = slf.try_borrow()?;
-        if let Some(ctx) = &this._context {
-            return Ok(ctx.bind(py).clone());
+        let (context, parent, trace_id, span_id) = with_ref(slf, |this| {
+            let context = this._context.as_ref().map(|ctx| ctx.clone_ref(py));
+            // The parent is only needed to build a missing context.
+            let parent = match context {
+                Some(_) => None,
+                None => this._parent_context.as_ref().map(|p| p.clone_ref(py)),
+            };
+            (context, parent, this.trace_id, this.span_id as u128)
+        })?;
+        if let Some(context) = context {
+            return Ok(context.into_bound(py));
         }
-        let parent = this._parent_context.as_ref().map(|p| p.bind(py).clone());
-        let (trace_id, span_id) = (this.trace_id, this.span_id as u128);
-        drop(this);
 
-        let new_ctx = match parent {
+        let new_ctx = match parent.map(|p| p.into_bound(py)) {
             // Fast path for the base class; a Python subclass may override `copy`, so
             // route through Python dispatch for those.
             Some(parent) if parent.is_exact_instance_of::<Context>() => {
@@ -743,12 +803,20 @@ impl SpanData {
             None => Context::new_root(py, trace_id, span_id)?.into_bound(py),
         };
 
-        let old = slf
-            .try_borrow_mut()?
-            ._context
-            .replace(new_ctx.clone().unbind());
-        drop(old);
-        Ok(new_ctx)
+        // Two threads can build the first context of the same child span at once. The first
+        // one stored wins, so every reader of this span shares one trace-level state.
+        let new_ref = new_ctx.clone().unbind();
+        let existing = with_mut(slf, |this| match &this._context {
+            Some(existing) => Some(existing.clone_ref(py)),
+            None => {
+                this._context = Some(new_ref);
+                None
+            }
+        })?;
+        Ok(match existing {
+            Some(existing) => existing.into_bound(py),
+            None => new_ctx,
+        })
     }
 
     /// Set the decision-maker tag; callers decide whether an existing value can be replaced.
@@ -758,7 +826,7 @@ impl SpanData {
     ) -> PyResult<String> {
         let context = Self::get_context(slf)?;
         let value = format!("-{}", sampling_mechanism);
-        let meta = context.borrow_mut().get_meta(slf.py());
+        let meta = Context::get_meta(&context)?;
         meta.set_item(SAMPLING_DECISION_TRACE_TAG_KEY, &value)?;
         Ok(value)
     }
@@ -779,8 +847,8 @@ impl SpanData {
             context.call_method1("_publish_sampling_decision", (decision, 0.0, false))?;
         }
         for key in SAMPLING_RATE_KEYS {
-            let root = Self::get_local_root(slf);
-            let removed = root.borrow_mut().attributes.remove_entry(key);
+            let root = Self::get_local_root(slf)?;
+            let removed = with_mut(&root, |root| root.attributes.remove_entry(key))?;
             // Attribute keys and values can own Python objects with reentrant finalizers.
             drop(removed);
         }
@@ -800,7 +868,7 @@ impl SpanData {
         let new_value: Option<Py<Context>> = value
             .extract()
             .map_err(|_| PyTypeError::new_err("context must be a Context instance or None"))?;
-        let old = std::mem::replace(&mut slf.borrow_mut()._context, new_value);
+        let old = with_mut(slf, |this| std::mem::replace(&mut this._context, new_value))?;
         drop(old);
         Ok(())
     }
@@ -816,18 +884,23 @@ impl SpanData {
     fn _context_for_child<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, Context>> {
         let py = slf.py();
 
-        let this = slf.borrow();
-        if let Some(ctx) = &this._context {
-            return Ok(ctx.bind(py).clone());
+        let (own, parent) = with_ref(slf, |this| {
+            let own = this._context.as_ref().map(|c| c.clone_ref(py));
+            // The parent context is only needed when the span has no context of its own.
+            let parent = match own {
+                Some(_) => None,
+                None => this._parent_context.as_ref().map(|p| p.clone_ref(py)),
+            };
+            (own, parent)
+        })?;
+        if let Some(ctx) = own {
+            return Ok(ctx.into_bound(py));
         }
-        let local_parent = this
-            ._parent_context
-            .as_ref()
-            .filter(|parent| !parent.bind(py).borrow().is_remote);
-        if let Some(parent) = local_parent {
-            return Ok(parent.bind(py).clone());
+        if let Some(parent) = parent.map(|p| p.into_bound(py)) {
+            if !with_ref(&parent, |parent| parent.is_remote)? {
+                return Ok(parent);
+            }
         }
-        drop(this);
 
         Self::get_context(slf)
     }
@@ -837,20 +910,25 @@ impl SpanData {
     // and differs from its parent's service.
     #[getter(_is_top_level)]
     #[inline(always)]
-    fn get_is_top_level(&self, py: Python<'_>) -> bool {
-        let Some(parent) = self._parent.as_ref() else {
-            return true;
+    fn get_is_top_level(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        let py = slf.py();
+        let parent_and_service = with_ref(slf, |this| {
+            this._parent
+                .as_ref()
+                .map(|parent| (parent.clone_ref(py), this.service.clone_ref(py)))
+        })?;
+        let Some((parent, service)) = parent_and_service else {
+            return Ok(true);
         };
-        if self.service.is_py_none(py) {
-            return false;
+        if service.is_py_none(py) {
+            return Ok(false);
         }
         match parent.bind(py).cast::<SpanData>() {
-            Ok(parent_span) => {
-                let parent_span = parent_span.borrow();
-                parent_span.service.is_py_none(py) || parent_span.service != self.service
-            }
+            Ok(parent_span) => with_ref(parent_span, |parent_span| {
+                parent_span.service.is_py_none(py) || parent_span.service != service
+            }),
             // Non-native parent object (shouldn't normally happen) - default to top-level.
-            Err(_) => true,
+            Err(_) => Ok(true),
         }
     }
 
@@ -871,10 +949,7 @@ impl SpanData {
         value: &Bound<'_, PyAny>,
     ) -> pyo3::PyResult<()> {
         if let Some((attr_key, attr_value)) = extract_attribute(key, value) {
-            let replaced = {
-                let mut span = slf.borrow_mut();
-                span.attributes.insert(attr_key, attr_value)
-            };
+            let replaced = with_mut(slf, |span| span.attributes.insert(attr_key, attr_value))?;
             // A replaced str subclass can run Python finalization when its last
             // reference is dropped, so release the SpanData borrow first.
             drop(replaced);
@@ -891,8 +966,8 @@ impl SpanData {
     #[pyo3(name = "_set_attributes")]
     fn set_attributes(slf: &Bound<'_, Self>, attrs: &Bound<'_, PyAny>) -> pyo3::PyResult<()> {
         if let Ok(d) = attrs.cast_exact::<PyDict>() {
-            for (k, v) in d.iter() {
-                let _ = Self::set_attribute(slf, &k, &v);
+            for (k, v) in dict_snapshot(d)?.iter() {
+                Self::set_attribute(slf, &k, &v)?;
             }
         } else if let Ok(m) = attrs.cast::<PyMapping>() {
             if let Ok(items) = m.items() {
@@ -906,7 +981,7 @@ impl SpanData {
                     let Ok(v) = pair.get_item(1) else {
                         continue;
                     };
-                    let _ = Self::set_attribute(slf, &k, &v);
+                    Self::set_attribute(slf, &k, &v)?;
                 }
             }
         }
@@ -916,67 +991,71 @@ impl SpanData {
 
     /// Return True if the span has an attribute with the given key.
     #[pyo3(name = "_has_attribute")]
-    fn has_attribute(&self, key: &Bound<'_, PyAny>) -> bool {
+    fn has_attribute(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
         let Ok(k) = key.cast::<PyString>() else {
-            return false;
+            return Ok(false);
         };
         let Ok(k_str) = k.to_str() else {
-            return false;
+            return Ok(false);
         };
-        self.attributes.contains_key(k_str)
+        with_ref(slf, |s| s.attributes.contains_key(k_str))
     }
 
     /// Remove an attribute by key.
     #[pyo3(name = "_remove_attribute")]
-    fn remove_attribute(&mut self, key: &Bound<'_, PyAny>) {
+    fn remove_attribute(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<()> {
         let Ok(k) = key.cast::<PyString>() else {
-            return;
+            return Ok(());
         };
         let Ok(k_str) = k.to_str() else {
-            return;
+            return Ok(());
         };
-        self.attributes.remove(k_str);
+        // The removed key and value can own Python objects with finalizers.
+        with_mut(slf, |s| s.attributes.remove_entry(k_str)).map(drop)
     }
 
     /// Return the raw stored value for the given key, or None if not found.
     /// Returns the natural Python type: str for Str, int for Int, float for Float.
     #[pyo3(name = "_get_attribute")]
     fn get_attribute<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         key: &Bound<'_, PyAny>,
-    ) -> Option<Bound<'py, PyAny>> {
-        let k = key.cast::<PyString>().ok()?;
-        let k_str = k.to_str().ok()?;
-        Some(self.attributes.get(k_str)?.as_py(py))
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = slf.py();
+        let Some(k_str) = key.cast::<PyString>().ok().and_then(|k| k.to_str().ok()) else {
+            return Ok(None);
+        };
+        with_ref(slf, |s| s.attributes.get(k_str).map(|v| v.as_py(py)))
     }
 
     /// Return the string attribute for the given key, or None if not a Str variant.
     #[pyo3(name = "_get_str_attribute")]
     fn get_str_attribute<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         key: &Bound<'_, PyAny>,
-    ) -> Option<Bound<'py, PyAny>> {
-        let k = key.cast::<PyString>().ok()?;
-        let k_str = k.to_str().ok()?;
-        match self.attributes.get(k_str)? {
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = slf.py();
+        let Some(k_str) = key.cast::<PyString>().ok().and_then(|k| k.to_str().ok()) else {
+            return Ok(None);
+        };
+        with_ref(slf, |s| match s.attributes.get(k_str)? {
             AttributeValue::Str(s) => Some(s.bind(py).clone().into_any()),
             _ => None,
-        }
+        })
     }
 
     /// Return the numeric attribute for the given key, or None if not a numeric variant.
     /// Returns int for Int values and float for Float values, preserving the original type.
     #[pyo3(name = "_get_numeric_attribute")]
     fn get_numeric_attribute<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         key: &Bound<'_, PyAny>,
-    ) -> Option<Bound<'py, PyAny>> {
-        let k = key.cast::<PyString>().ok()?;
-        let k_str = k.to_str().ok()?;
-        match self.attributes.get(k_str)? {
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = slf.py();
+        let Some(k_str) = key.cast::<PyString>().ok().and_then(|k| k.to_str().ok()) else {
+            return Ok(None);
+        };
+        with_ref(slf, |s| match s.attributes.get(k_str)? {
             AttributeValue::Int(i) => {
                 Some(i.into_pyobject(py).expect("i64 into_pyobject").into_any())
             }
@@ -984,19 +1063,22 @@ impl SpanData {
                 Some(f.into_pyobject(py).expect("f64 into_pyobject").into_any())
             }
             AttributeValue::Str(_) => None,
-        }
+        })
     }
 
     /// Return all attributes merged into a single dict.
     /// Values are the natural Python type (str, int, or float).
     /// Used by callers that propagate span attributes (e.g. parent-span copy).
     #[pyo3(name = "_get_attributes")]
-    fn get_attributes<'py>(&self, py: Python<'py>) -> pyo3::PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (k, v) in &self.attributes {
-            d.set_item(k.as_bound(py), v.as_py(py))?;
-        }
-        Ok(d)
+    fn get_attributes<'py>(slf: &Bound<'py, Self>) -> pyo3::PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            let d = PyDict::new(py);
+            for (k, v) in &s.attributes {
+                d.set_item(k.as_bound(py), v.as_py(py))?;
+            }
+            Ok(d)
+        })?
     }
 
     /// Return all Str-variant attributes as a Python dict snapshot.
@@ -1004,14 +1086,17 @@ impl SpanData {
     /// Note: Int values with abs > 2^53 are NOT folded in here; the encoder
     /// is responsible for moving them from metrics to meta at encode time.
     #[pyo3(name = "_get_str_attributes")]
-    fn get_str_attributes<'py>(&self, py: Python<'py>) -> pyo3::PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (k, v) in &self.attributes {
-            if let AttributeValue::Str(s) = v {
-                d.set_item(k.as_bound(py), s.bind(py))?;
+    fn get_str_attributes<'py>(slf: &Bound<'py, Self>) -> pyo3::PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            let d = PyDict::new(py);
+            for (k, v) in &s.attributes {
+                if let AttributeValue::Str(s) = v {
+                    d.set_item(k.as_bound(py), s.bind(py))?;
+                }
             }
-        }
-        Ok(d)
+            Ok(d)
+        })?
     }
 
     /// Return all numeric (Int and Float) attributes as a Python dict snapshot.
@@ -1020,20 +1105,23 @@ impl SpanData {
     /// Note: the encoder is responsible for moving Int values with abs > 2^53
     /// out of metrics and into meta as strings before serialization.
     #[pyo3(name = "_get_numeric_attributes")]
-    fn get_numeric_attributes<'py>(&self, py: Python<'py>) -> pyo3::PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (k, v) in &self.attributes {
-            match v {
-                AttributeValue::Int(i) => {
-                    d.set_item(k.as_bound(py), *i)?;
+    fn get_numeric_attributes<'py>(slf: &Bound<'py, Self>) -> pyo3::PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            let d = PyDict::new(py);
+            for (k, v) in &s.attributes {
+                match v {
+                    AttributeValue::Int(i) => {
+                        d.set_item(k.as_bound(py), *i)?;
+                    }
+                    AttributeValue::Float(f) => {
+                        d.set_item(k.as_bound(py), *f)?;
+                    }
+                    AttributeValue::Str(_) => {}
                 }
-                AttributeValue::Float(f) => {
-                    d.set_item(k.as_bound(py), *f)?;
-                }
-                AttributeValue::Str(_) => {}
             }
-        }
-        Ok(d)
+            Ok(d)
+        })?
     }
 
     /// Apply setdefault semantics from a Python dict/mapping: for each key/value pair,
@@ -1048,8 +1136,8 @@ impl SpanData {
         values: &Bound<'_, PyAny>,
     ) -> pyo3::PyResult<()> {
         if let Ok(d) = values.cast_exact::<PyDict>() {
-            for (k, v) in d.iter() {
-                set_default_attribute(slf, &k, &v, None);
+            for (k, v) in dict_snapshot(d)?.iter() {
+                set_default_attribute(slf, &k, &v, None)?;
             }
         } else if let Ok(m) = values.cast::<PyMapping>() {
             if let Ok(items) = m.items() {
@@ -1063,7 +1151,7 @@ impl SpanData {
                     let Ok(v) = pair.get_item(1) else {
                         continue;
                     };
-                    set_default_attribute(slf, &k, &v, None);
+                    set_default_attribute(slf, &k, &v, None)?;
                 }
             }
         }
@@ -1077,70 +1165,59 @@ impl SpanData {
         slf: &Bound<'_, Self>,
         meta: &Bound<'_, PyDict>,
         metrics: &Bound<'_, PyDict>,
-    ) {
-        for (k, v) in meta.iter() {
-            set_default_attribute(slf, &k, &v, Some(&W3C_PROPAGATION_STATE_KEYS));
+    ) -> PyResult<()> {
+        for (k, v) in dict_snapshot(meta)?.iter() {
+            set_default_attribute(slf, &k, &v, Some(&W3C_PROPAGATION_STATE_KEYS))?;
         }
-        for (k, v) in metrics.iter() {
-            set_default_attribute(slf, &k, &v, None);
+        for (k, v) in dict_snapshot(metrics)?.iter() {
+            set_default_attribute(slf, &k, &v, None)?;
         }
+        Ok(())
     }
     // meta_struct methods
 
     fn _set_struct_tag(
-        &mut self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         key: &str,
         value: &Bound<'_, PyDict>,
     ) -> pyo3::PyResult<()> {
-        let dict = self
-            .meta_struct
-            .get_or_insert_with(|| PyDict::new(py).unbind())
-            .bind(py);
-        dict.set_item(key, value)
+        Self::meta_struct_dict(slf)?.set_item(key, value)
     }
 
     fn _get_struct_tag<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         key: &str,
     ) -> pyo3::PyResult<Option<Bound<'py, PyAny>>> {
-        match &self.meta_struct {
+        match Self::existing_meta_struct_dict(slf)? {
             None => Ok(None),
-            Some(dict) => dict.bind(py).get_item(key),
+            Some(dict) => dict.get_item(key),
         }
     }
 
     fn _remove_struct_tag<'py>(
-        &mut self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         key: &str,
     ) -> pyo3::PyResult<Option<Bound<'py, PyAny>>> {
-        match &self.meta_struct {
+        match Self::existing_meta_struct_dict(slf)? {
             None => Ok(None),
             Some(dict) => {
-                let dict = dict.bind(py);
                 let value = dict.get_item(key)?;
                 if value.is_some() {
-                    dict.del_item(key)?;
+                    del_item_ignoring_missing(&dict, key)?;
                 }
                 Ok(value)
             }
         }
     }
 
-    fn _has_meta_structs(&self, py: Python<'_>) -> bool {
-        self.meta_struct
-            .as_ref()
-            .map(|d| !d.bind(py).is_empty())
-            .unwrap_or(false)
+    fn _has_meta_structs(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        Ok(Self::existing_meta_struct_dict(slf)?
+            .map(|d| !d.is_empty())
+            .unwrap_or(false))
     }
 
-    fn _get_meta_structs<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> {
-        match &self.meta_struct {
-            None => PyDict::new(py),
-            Some(dict) => dict.bind(py).clone(),
-        }
+    fn _get_meta_structs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        Ok(Self::existing_meta_struct_dict(slf)?.unwrap_or_else(|| PyDict::new(slf.py())))
     }
     // --- Span links ---
 
@@ -1149,14 +1226,14 @@ impl SpanData {
     /// regular links replace any existing link with the same span_id.
     #[pyo3(signature = (trace_id, span_id, tracestate=None, flags=None, attributes=None))]
     fn _set_link(
-        &mut self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         trace_id: u128,
         span_id: u64,
         tracestate: Option<&Bound<'_, PyAny>>,
         flags: Option<i64>,
         attributes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let py = slf.py();
         let attrs = match attributes {
             None => Default::default(),
             Some(obj) if obj.is_none() => Default::default(),
@@ -1186,26 +1263,33 @@ impl SpanData {
 
         let native_link = build_native_link(trace_id, span_id, tracestate, flags, attrs);
 
-        if is_span_pointer {
-            self.span_links.push(native_link);
-        } else {
-            match self.span_links.iter().position(|l| l.span_id == span_id) {
-                Some(idx) => self.span_links[idx] = native_link,
-                None => self.span_links.push(native_link),
+        let replaced = with_mut(slf, |s| {
+            if is_span_pointer {
+                s.span_links.push(native_link);
+                return None;
             }
-        }
+            match s.span_links.iter().position(|l| l.span_id == span_id) {
+                Some(idx) => Some(std::mem::replace(&mut s.span_links[idx], native_link)),
+                None => {
+                    s.span_links.push(native_link);
+                    None
+                }
+            }
+        })?;
+        // The replaced link owns Python strings; drop them after the borrow ends.
+        drop(replaced);
         Ok(())
     }
 
     /// Add a SpanEvent to native storage.
     #[pyo3(signature = (name, attributes = None, time_unix_nano = None))]
     fn _add_event(
-        &mut self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         name: &Bound<'_, PyAny>,
         attributes: Option<&Bound<'_, PyAny>>,
         time_unix_nano: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let py = slf.py();
         let name = extract_backed_string_or_default(name);
         let time_unix_nano = extract_time_unix_nano(time_unix_nano);
         let attrs = match attributes {
@@ -1223,36 +1307,42 @@ impl SpanData {
                 }
             }
         };
-        self.span_events.push(NativeSpanEvent {
+        let event = NativeSpanEvent {
             name,
             time_unix_nano,
             attributes: attrs,
-        });
-        Ok(())
+        };
+        with_mut(slf, |s| s.span_events.push(event))
     }
 
     /// Materialize all stored links back to PyO3 SpanLink objects.
-    fn _get_links(&self, py: Python<'_>) -> PyResult<Vec<Py<SpanLink>>> {
-        self.span_links
-            .iter()
-            .map(|l| native_span_link_to_py(py, l))
-            .collect()
+    fn _get_links(slf: &Bound<'_, Self>) -> PyResult<Vec<Py<SpanLink>>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            s.span_links
+                .iter()
+                .map(|l| native_span_link_to_py(py, l))
+                .collect()
+        })?
     }
 
     /// Materialize all stored events back to PyO3 SpanEvent objects.
-    fn _get_events(&self, py: Python<'_>) -> PyResult<Vec<Py<SpanEvent>>> {
-        self.span_events
-            .iter()
-            .map(|e| native_span_event_to_py(py, e))
-            .collect()
+    fn _get_events(slf: &Bound<'_, Self>) -> PyResult<Vec<Py<SpanEvent>>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            s.span_events
+                .iter()
+                .map(|e| native_span_event_to_py(py, e))
+                .collect()
+        })?
     }
 
-    fn _has_links(&self) -> bool {
-        !self.span_links.is_empty()
+    fn _has_links(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        with_ref(slf, |s| !s.span_links.is_empty())
     }
 
-    fn _has_events(&self) -> bool {
-        !self.span_events.is_empty()
+    fn _has_events(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        with_ref(slf, |s| !s.span_events.is_empty())
     }
 
     // --- Cyclic GC support ---
@@ -1328,13 +1418,13 @@ impl SpanData {
         Ok(())
     }
 
-    fn __clear__(&mut self) {
+    fn __clear__(slf: &Bound<'_, Self>) -> PyResult<()> {
         // Reset to Default to drop every owned Python reference so CPython can break
         // cycles. Assigning the whole struct is correct-by-construction: it cannot drift
         // out of sync with __traverse__ when fields are added. `Default` is a valid state
         // (duration -> None = "not finished"); the object is garbage being collected, so
         // resetting scalars and freeing collection buffers here is harmless.
-        *self = Self::default();
+        with_mut(slf, std::mem::take).map(drop)
     }
 }
 
@@ -1404,7 +1494,7 @@ fn py_dict_to_link_attrs(
     dict: &Bound<'_, PyDict>,
 ) -> PyResult<std::collections::HashMap<PyBackedString, PyBackedString>> {
     let mut out = std::collections::HashMap::new();
-    for (k, v) in dict.iter() {
+    for (k, v) in dict_snapshot(dict)?.iter() {
         for (fk, fv) in flatten_key_value_vec_fn(py, &k, &v)? {
             // fk is a Bound<PyAny> (Python string) — extract as PyBackedString (zero-copy borrow)
             let key: PyBackedString = fk.extract()?;
@@ -1430,7 +1520,7 @@ fn py_dict_to_event_attrs(
     dict: &Bound<'_, PyDict>,
 ) -> PyResult<std::collections::HashMap<PyBackedString, AttributeAnyValue<PyTraceData>>> {
     let mut out = std::collections::HashMap::new();
-    for (k, v) in dict.iter() {
+    for (k, v) in dict_snapshot(dict)?.iter() {
         let key: PyBackedString = k.extract()?;
         let val = py_value_to_attribute_any_value(py, &v)?;
         out.insert(key, val);

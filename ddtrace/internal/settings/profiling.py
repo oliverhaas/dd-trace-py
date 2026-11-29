@@ -85,6 +85,9 @@ def _is_platform_supported() -> tuple[str, bool]:
         return ("profiling is not supported on 32-bit %s" % system, False)
     if sys.version_info >= (3, 16):
         return ("profiling is not yet supported on Python %d.%d" % sys.version_info[:2], False)
+    # The native collectors are not free-threading safe yet, and importing them re-enables the GIL.
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        return ("profiling is not yet supported on free-threaded builds", False)
     return ("", True)
 
 
@@ -724,6 +727,8 @@ if not platform_is_supported:
         logger.debug("Profiling is not supported on this platform (%s), disabling", platform_unsupported_msg)
     config.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
     config.install = False  # pyright: ignore[reportAttributeAccessIssue]
+    # Remote Config starts the profiler without looking at config.enabled.
+    config.remote_config_experiment = False  # pyright: ignore[reportAttributeAccessIssue]
     config.stack.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
     config.exception.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
     config.native_heap.enabled = False  # pyright: ignore[reportAttributeAccessIssue]

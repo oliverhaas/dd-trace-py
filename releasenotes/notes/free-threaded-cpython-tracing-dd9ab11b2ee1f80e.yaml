@@ -1,0 +1,7 @@
+---
+features:
+  - |
+    tracing: Adds experimental support for free-threaded CPython 3.15 builds, where tracing runs
+    without re-enabling the global interpreter lock (GIL). On these builds ``ddtrace`` must be
+    installed from source, profiling is not supported yet, and Code Security (IAST) and Software
+    Composition Analysis re-enable the GIL.

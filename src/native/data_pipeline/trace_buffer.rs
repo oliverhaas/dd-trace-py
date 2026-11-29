@@ -30,6 +30,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use super::TraceExporterBuilderPy;
+use crate::py_lock::with_ref;
 use crate::py_string::{PyBackedString, PyTraceData};
 use crate::shared_runtime::SharedRuntimePy;
 use crate::span::wire::build_wire_span;
@@ -328,13 +329,15 @@ impl TraceBufferPy {
                 skipped += 1;
                 continue;
             };
-            // A span that some other frame still borrows mutably would make `borrow` panic, and a
-            // panic reaches Python as a PanicException that `except Exception` does not catch.
-            let Ok(span) = span.try_borrow() else {
+            // with_ref fails if this thread already borrows the span mutably, or once the
+            // free-threaded wait limit is reached. The span is then skipped.
+            let Ok(wire_span) =
+                with_ref(span, |span| build_wire_span(py, span, dd_origin.as_ref()))
+            else {
                 skipped += 1;
                 continue;
             };
-            chunk.push(build_wire_span(py, &span, dd_origin.as_ref()));
+            chunk.push(wire_span);
         }
 
         // In synchronous mode `send_chunk` blocks until the worker has exported the batch, which is
