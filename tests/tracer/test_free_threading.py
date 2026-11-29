@@ -1,4 +1,4 @@
-"""Spans and contexts that several threads use at once.
+"""Spans and contexts that several threads use at once, and the GIL on free-threaded builds.
 
 The threads only run in parallel on free-threaded builds, where the borrow helpers in
 src/native/py_lock.rs make them wait for each other.
@@ -233,3 +233,19 @@ def test_span_write_waits_for_a_read_on_another_thread():
 
     assert waiting
     assert span.get_tag("written") == "value"
+
+
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="needs a free-threaded build")
+@pytest.mark.subprocess(env=dict(PYTHON_GIL=None), out="OK\n", err=None)
+def test_tracing_keeps_the_gil_disabled():
+    import sys
+
+    import ddtrace.auto  # noqa: F401
+    from ddtrace.trace import tracer
+
+    with tracer.trace("operation") as span:
+        span.set_tag("key", "value")
+
+    assert not sys._is_gil_enabled()
+
+    print("OK")
