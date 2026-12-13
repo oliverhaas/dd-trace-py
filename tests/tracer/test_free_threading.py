@@ -14,6 +14,7 @@ import pytest
 from ddtrace.constants import AUTO_KEEP
 from ddtrace.constants import USER_KEEP
 from ddtrace.internal.constants import SamplingMechanism
+from ddtrace.internal.native._msgpack import packb
 from ddtrace.internal.sampling import _set_sampling_tags
 from ddtrace.propagation.http import HTTPPropagator
 from ddtrace.trace import Context
@@ -114,19 +115,19 @@ def test_context_shared_by_threads():
     assert {span.context.sampling_priority for span in children} == {USER_KEEP}
 
 
-def test_baggage_item_and_struct_tag_removed_by_several_threads():
+def test_baggage_item_and_meta_struct_removed_by_several_threads():
     context = Context(trace_id=1, span_id=2)
     span = Span("shared")
 
     def set_and_remove(n: int) -> None:
         context.set_baggage_item("key", "value")
         context.remove_baggage_item("key")
-        span._set_struct_tag("key", {"n": n})
-        span._remove_struct_tag("key")
+        span._set_meta_struct("key", packb({"n": n}))
+        span._remove_meta_struct("key")
 
     assert _run_in_threads([set_and_remove] * 4, 2000) == []
     assert context.get_baggage_item("key") is None
-    assert span._get_struct_tag("key") is None
+    assert span._get_meta_struct("key") is None
 
 
 def test_span_context_first_build_wins():

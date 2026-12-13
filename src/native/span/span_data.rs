@@ -11,8 +11,8 @@ use pyo3::{
 use super::attributes::{AttrKey, AttributeMap, AttributeValue};
 use crate::context::Context;
 use crate::ddtrace_utils::flatten_key_value_vec as flatten_key_value_vec_fn;
-use crate::py_lock::{del_item_ignoring_missing, dict_snapshot, with_mut, with_ref};
-use crate::py_string::{PyBackedString, PyTraceData};
+use crate::py_lock::{dict_snapshot, with_mut, with_ref};
+use crate::py_string::{Bytes, PyBackedString, PyTraceData};
 use libdd_trace_utils::span::{
     v04::{
         AttributeAnyValue, AttributeArrayValue, SpanEvent as NativeSpanEvent,
@@ -63,9 +63,10 @@ pub struct SpanData {
     /// Populated on first read; invalidated on every write to `trace_id`.
     /// `trace_id` is always the source of truth.
     pub _trace_id_py: Option<Py<PyAny>>,
-    /// Storage for meta_struct values: dict[str, Any].
-    /// None until first use; initialized to an empty dict in __new__.
-    pub meta_struct: Option<Py<PyDict>>,
+    /// meta_struct entries, already encoded as msgpack by the Python `Span` that owns the live
+    /// values. The agent spec types the field `map<string, bytes>`, so this never holds a Python
+    /// object: it cannot form a reference cycle and needs no GC traversal.
+    pub(crate) meta_struct: Vec<(PyBackedString, Bytes)>,
     /// The parent `Span` (a `SpanData` subclass), or `None` for a root span.
     /// Set from Python during span creation; read natively by the context
     /// provider when walking the ancestor chain in `_update_active`.
@@ -98,25 +99,6 @@ impl SpanData {
     pub fn set_trace_id_native(&mut self, id: u128) {
         self.trace_id = id;
         self._trace_id_py = None;
-    }
-
-    /// Return the meta_struct dict, creating it on first use. Dict operations run
-    /// after the borrow ends.
-    fn meta_struct_dict<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
-        let py = slf.py();
-        with_mut(slf, |s| {
-            s.meta_struct
-                .get_or_insert_with(|| PyDict::new(py).unbind())
-                .bind(py)
-                .clone()
-        })
-    }
-
-    fn existing_meta_struct_dict<'py>(
-        slf: &Bound<'py, Self>,
-    ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let py = slf.py();
-        with_ref(slf, |s| s.meta_struct.as_ref().map(|d| d.bind(py).clone()))
     }
 }
 
@@ -1175,49 +1157,77 @@ impl SpanData {
         Ok(())
     }
     // meta_struct methods
+    //
+    // meta_struct maps a key to bytes the product has already encoded, as the agent spec defines
+    // it. The `_set_struct_tag` family on the Python `Span` holds live, mutable dicts instead and
+    // is transitional: the writers encode those dicts into these methods.
 
-    fn _set_struct_tag(
+    fn _set_meta_struct(
         slf: &Bound<'_, Self>,
         key: &str,
-        value: &Bound<'_, PyDict>,
-    ) -> pyo3::PyResult<()> {
-        Self::meta_struct_dict(slf)?.set_item(key, value)
-    }
-
-    fn _get_struct_tag<'py>(
-        slf: &Bound<'py, Self>,
-        key: &str,
-    ) -> pyo3::PyResult<Option<Bound<'py, PyAny>>> {
-        match Self::existing_meta_struct_dict(slf)? {
-            None => Ok(None),
-            Some(dict) => dict.get_item(key),
-        }
-    }
-
-    fn _remove_struct_tag<'py>(
-        slf: &Bound<'py, Self>,
-        key: &str,
-    ) -> pyo3::PyResult<Option<Bound<'py, PyAny>>> {
-        match Self::existing_meta_struct_dict(slf)? {
-            None => Ok(None),
-            Some(dict) => {
-                let value = dict.get_item(key)?;
-                if value.is_some() {
-                    del_item_ignoring_missing(&dict, key)?;
-                }
-                Ok(value)
+        value: &Bound<'_, PyBytes>,
+    ) -> PyResult<()> {
+        let encoded = Bytes::from_owned_bytes(value.as_bytes().to_vec());
+        with_mut(slf, |s| {
+            match s.meta_struct.iter_mut().find(|(k, _)| k.as_ref() == key) {
+                Some((_, slot)) => *slot = encoded,
+                None => s
+                    .meta_struct
+                    .push((PyBackedString::from_owned(key.to_owned()), encoded)),
             }
-        }
+        })
+    }
+
+    fn _get_meta_struct<'py>(
+        slf: &Bound<'py, Self>,
+        key: &str,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let py = slf.py();
+        with_ref(slf, |s| {
+            s.meta_struct
+                .iter()
+                .find(|(k, _)| k.as_ref() == key)
+                .map(|(_, v)| PyBytes::new(py, v.as_ref()))
+        })
+    }
+
+    fn _remove_meta_struct<'py>(
+        slf: &Bound<'py, Self>,
+        key: &str,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let removed = with_mut(slf, |s| {
+            let index = s.meta_struct.iter().position(|(k, _)| k.as_ref() == key)?;
+            // `remove` rather than `swap_remove`: the encoders write the entries in insertion order.
+            Some(s.meta_struct.remove(index))
+        })?;
+        Ok(removed.map(|(_, value)| PyBytes::new(slf.py(), value.as_ref())))
+    }
+
+    /// Encode the live struct tags into this span, which the writer calls before it hands the span
+    /// to the Rust encoder. A native span holds no live struct tags, so there is nothing to do;
+    /// the Python `Span` overrides it.
+    fn _encode_struct_tags(_slf: &Bound<'_, Self>) {}
+
+    /// Return the struct tags the Python encoders write. A native span holds only encoded tags; the
+    /// Python `Span` overrides it to add the encoding of its live dicts.
+    fn _packed_struct_tags<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        Self::_get_meta_structs(slf)
     }
 
     fn _has_meta_structs(slf: &Bound<'_, Self>) -> PyResult<bool> {
-        Ok(Self::existing_meta_struct_dict(slf)?
-            .map(|d| !d.is_empty())
-            .unwrap_or(false))
+        with_ref(slf, |s| !s.meta_struct.is_empty())
     }
 
     fn _get_meta_structs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
-        Ok(Self::existing_meta_struct_dict(slf)?.unwrap_or_else(|| PyDict::new(slf.py())))
+        let py = slf.py();
+        let out = PyDict::new(py);
+        with_ref(slf, |s| {
+            for (k, v) in &s.meta_struct {
+                out.set_item(k.as_ref(), PyBytes::new(py, v.as_ref()))?;
+            }
+            Ok::<_, pyo3::PyErr>(())
+        })??;
+        Ok(out)
     }
     // --- Span links ---
 
@@ -1347,20 +1357,17 @@ impl SpanData {
 
     // --- Cyclic GC support ---
     //
-    // Without these, any reference cycle that passes through `meta_struct`
-    // (`Py<PyDict>`) or `_trace_id_py` (`Py<PyAny>`) is invisible to CPython's
+    // Without these, any reference cycle that passes through `_trace_id_py`
+    // (`Py<PyAny>`) or the parent/context links is invisible to CPython's
     // cyclic GC and leaks forever. This was the root cause of a memory
     // regression in 4.x where pure-Python span attributes were migrated to
     // native storage (libdatadog `Span<PyTraceData>`) without preserving the
     // implicit GC traversal that `__slots__` on the Python `Span` class used
-    // to provide. See repro: a span -> meta_struct -> dict -> list -> span
-    // cycle is uncollectable in 4.x but collectable in 3.x.
+    // to provide. The live meta_struct dicts sit in a `Span` slot, which CPython
+    // traverses itself.
     fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
         if let Some(o) = &self._trace_id_py {
             visit.call(o)?;
-        }
-        if let Some(d) = &self.meta_struct {
-            visit.call(d)?;
         }
         // Span relationships close span -> ancestor cycles; `_parent_context`
         // can reach back to the span through the Context. All must be visited
@@ -1394,6 +1401,13 @@ impl SpanData {
         for (k, v) in self.attributes.iter() {
             k.traverse(&visit)?;
             v.traverse(&visit)?;
+        }
+        // meta_struct values are encoded bytes with no Python references. The keys visit nothing
+        // today either, because `_set_meta_struct` copies them into Rust strings. They are
+        // visited anyway, like every other `PyBackedString`, so that the GC stays correct if the
+        // setter ever keeps the caller's `str` instead of copying it.
+        for (k, _) in self.meta_struct.iter() {
+            k.traverse(&visit)?;
         }
         for link in self.span_links.iter() {
             link.tracestate.traverse(&visit)?;

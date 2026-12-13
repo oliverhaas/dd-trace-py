@@ -1,3 +1,4 @@
+import importlib
 import io
 import logging
 import logging.handlers
@@ -409,6 +410,51 @@ def test_get_logger_normalizes_package_module_names(name, expected):
         assert logger_name(name) == expected
 
 
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "ddtrace.internal._runtime_id",
+        "ddtrace.internal.atexit",
+        "ddtrace.internal.forksafe",
+        "ddtrace.internal.native_runtime",
+        "ddtrace.internal.packages",
+        "ddtrace.internal.utils.formats",
+        "ddtrace.internal.test_visibility.coverage_report_utils",
+        "ddtrace.internal.utils.entry_points",
+        "ddtrace.testing.internal.api_client",
+        "ddtrace.testing.internal.cached_file_provider",
+        "ddtrace.testing.internal.ci",
+        "ddtrace.testing.internal.dynamic_atr_retries",
+        "ddtrace.testing.internal.env_tags",
+        "ddtrace.testing.internal.git",
+        "ddtrace.testing.internal.http",
+        "ddtrace.testing.internal.logs",
+        "ddtrace.testing.internal.offline_mode",
+        "ddtrace.testing.internal.pytest._discovery",
+        "ddtrace.testing.internal.pytest.bdd",
+        "ddtrace.testing.internal.pytest.plugin",
+        "ddtrace.testing.internal.pytest.utils",
+        "ddtrace.testing.internal.pytest.xdist",
+        "ddtrace.testing.internal.session_manager",
+        "ddtrace.testing.internal.settings_data",
+        "ddtrace.testing.internal.telemetry",
+        "ddtrace.testing.internal.tracer_api.context",
+        "ddtrace.testing.internal.tracer_api.coverage",
+        "ddtrace.testing.internal.version",
+        "ddtrace.testing.internal.writer",
+    ],
+)
+def test_stdlib_logger_modules_use_logger_name(module_name):
+    module = importlib.import_module(module_name)
+    module_logger = getattr(module, "log", None) or getattr(module, "_log", None) or module.LOG
+
+    assert module_logger.name == logger_name(module.__name__)
+    # The name the module gets once ported into its package maps back to the module's current path.
+    package = "_ddtrace_testing" if module_name.startswith("ddtrace.testing") else "_ddtrace_internal"
+    ported_name = module_name.replace(package.replace("_ddtrace_", "ddtrace.", 1), package, 1)
+    assert logger_name(ported_name) == module_name
+
+
 def test_logger_log_level_from_env_applies_to_moved_code(monkeypatch):
     # The setting keeps the name it had before the code moved out of ddtrace
     monkeypatch.setenv("_DD_INTERNAL_COVERAGE_LOG_LEVEL", "ERROR")
@@ -495,9 +541,70 @@ def _product_log_output(*args, exc_message="boom", **kwargs):
     return stream.getvalue()
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"_DD_INTERNAL_LOG_LEVEL": "DEBUG", "_DD_INTERNAL_COVERAGE_LOG_LEVEL": "ERROR"},
+        {"_DD_INTERNAL_COVERAGE_LOG_LEVEL": "ERROR", "_DD_INTERNAL_LOG_LEVEL": "DEBUG"},
+    ],
+    ids=["parent-first", "child-first"],
+)
+def test_logger_log_level_parent_and_child_in_any_order(monkeypatch, settings):
+    for name, level in settings.items():
+        monkeypatch.setenv(name, level)
+
+    with (
+        mock.patch.object(ddtrace.internal.logger, "LOG_LEVEL_TRIE", ddtrace.internal.logger.LoggerPrefix.build_trie()),
+        mock.patch.dict(logging.root.manager.loggerDict),
+    ):
+        assert get_logger("ddtrace.internal.module").level == logging.DEBUG
+        assert get_logger("ddtrace.internal.coverage.code").level == logging.ERROR
+
+
+def test_logger_log_level_falls_back_to_nearest_configured_ancestor(monkeypatch):
+    monkeypatch.setenv("_DD_INTERNAL_LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("_DD_INTERNAL_COVERAGE_DETAIL_LOG_LEVEL", "ERROR")
+
+    trie = ddtrace.internal.logger.LoggerPrefix.build_trie()
+
+    assert trie.lookup("ddtrace.internal.coverage.detail.x") == logging.ERROR
+    assert trie.lookup("ddtrace.internal.coverage.detail") == logging.ERROR
+    # Neither the intermediate node nor an unconfigured sibling has its own level: the ancestor's applies
+    assert trie.lookup("ddtrace.internal.coverage") == logging.DEBUG
+    assert trie.lookup("ddtrace.internal.coverage.other") == logging.DEBUG
+    assert trie.lookup("ddtrace.other") is None
+
+
+def test_product_log_exception_text_with_format_specifier():
+    # The exception text is appended to the message after its arguments are interpolated, so a "%s" in it must
+    # neither break the formatting nor lose the record
+    output = _product_log_output(
+        "failed %s", "arg", exc_info=True, extra={"product": "example"}, exc_message="bad %s value"
+    )
+
+    assert "example::failed arg" in output
+    assert "ValueError: bad %s value" in output
+
+
 def test_product_log_formats_exc_info():
     # format_exception takes (type, value, tb) on every supported Python; the single-argument form is 3.10+ only
     output = _product_log_output("failed", exc_info=True, extra={"product": "example"})
 
     assert "example::failed" in output
     assert "ValueError: boom" in output
+
+
+@pytest.mark.parametrize("exc_info", [False, True], ids=["plain", "exc-info"])
+def test_product_log_too_few_format_args_do_not_raise(exc_info):
+    # log_filter runs as a Logger filter, where an exception escapes into the caller instead of being caught by
+    # Handler.handleError, so a malformed logging call must not raise
+    output = _product_log_output("failed %s %s", 1, exc_info=exc_info, extra={"product": "example"})
+
+    assert "example::failed %s %s" in output
+
+
+@pytest.mark.parametrize("exc_info", [False, True], ids=["plain", "exc-info"])
+def test_product_log_wrong_format_arg_type_does_not_raise(exc_info):
+    output = _product_log_output("failed %d", "not a number", exc_info=exc_info, extra={"product": "example"})
+
+    assert "example::failed %d" in output
