@@ -519,6 +519,27 @@ impl SpanData {
         with_ref(slf, |s| s.duration.is_some())
     }
 
+    /// Set the duration unless the span is already finished, and return whether this call set it.
+    ///
+    /// Checking and setting in one borrow lets only one of several threads run the finish callbacks.
+    fn _try_finish(slf: &Bound<'_, Self>, finish_ns: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let finish_ns = finish_ns
+            .extract::<i64>()
+            .or_else(|_| finish_ns.extract::<f64>().map(|f| f as i64))?;
+        with_mut(slf, |s| {
+            if s.duration.is_some() {
+                return false;
+            }
+            // be defensive so we don't die if start isn't set
+            s.duration = Some(if s.start == 0 {
+                0
+            } else {
+                finish_ns.saturating_sub(s.start)
+            });
+            true
+        })
+    }
+
     // start property - converts start (nanoseconds) to seconds
     #[getter]
     #[inline(always)]

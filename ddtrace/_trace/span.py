@@ -239,11 +239,8 @@ class Span(SpanData):
             self._finish_ns(int(finish_time * 1e9))
 
     def _finish_ns(self, finish_time_ns: int) -> None:
-        if self.duration_ns is not None:
+        if not self._try_finish(finish_time_ns):
             return
-
-        # be defensive so we don't die if start isn't set
-        self.duration_ns = finish_time_ns - (self.start_ns or finish_time_ns)
 
         for cb in self._on_finish_callbacks:
             cb(self)

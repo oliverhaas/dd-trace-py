@@ -1273,6 +1273,7 @@ class SpanData:
     ) -> None: ...
     @property
     def finished(self) -> bool: ...  # Read-only, returns duration_ns != -1
+    def _try_finish(self, finish_ns: Union[int, float]) -> bool: ...
     @property
     def _is_top_level(self) -> bool: ...  # Read-only: no parent, or service differs from parent's
     @property

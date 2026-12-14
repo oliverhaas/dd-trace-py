@@ -130,6 +130,17 @@ def test_baggage_item_and_meta_struct_removed_by_several_threads():
     assert span._get_meta_struct("key") is None
 
 
+def test_span_finished_by_several_threads_runs_callbacks_once():
+    finished: list[Span] = []
+    spans = [Span("shared", on_finish=[finished.append]) for _ in range(2000)]
+
+    def finish(n: int) -> None:
+        spans[n].finish()
+
+    assert _run_in_threads([finish] * 4, len(spans)) == []
+    assert sorted(map(id, finished)) == sorted(map(id, spans))
+
+
 def test_span_context_first_build_wins():
     """A build of a span's context that finishes after another build returns the stored context."""
     nested: list[Context] = []
