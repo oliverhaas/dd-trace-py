@@ -7,6 +7,7 @@ use pyo3::{
 };
 
 use crate::ddtrace_utils::flatten_key_value_vec as flatten_key_value_vec_fn;
+use crate::py_lock::dict_snapshot;
 use crate::py_string::PyBackedString;
 
 /// Marks a `flags` value as set, in the native `u32` where the Python `Option<i64>` cannot survive.
@@ -84,7 +85,7 @@ impl SpanLink {
         let attrs_bound = self.attributes.bind(py);
         if !attrs_bound.is_empty() {
             let attrs_out = PyDict::new(py);
-            for (k, v) in attrs_bound.iter() {
+            for (k, v) in dict_snapshot(attrs_bound)?.iter() {
                 for (fk, fv) in flatten_key_value_vec_fn(py, &k, &v)? {
                     // Stringify values: bools as lowercase; strings via PyBackedString
                     // (zero-copy); anything else stringified via str() then extracted

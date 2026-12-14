@@ -7,6 +7,8 @@ use pyo3::{
     Bound, IntoPyObject, Py, PyResult, Python,
 };
 
+use crate::py_lock::{del_item_ignoring_missing, with_mut, with_ref};
+
 const ORIGIN_KEY: &str = "_dd.origin";
 const SAMPLING_PRIORITY_KEY: &str = "_sampling_priority_v1";
 const USER_ID_KEY: &str = "_dd.p.usr.id";
@@ -56,7 +58,7 @@ fn is_printable_ascii(s: &str) -> bool {
 #[inline]
 fn del_item_if_present(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<()> {
     if dict.contains(key)? {
-        dict.del_item(key)?;
+        del_item_ignoring_missing(dict, key)?;
     }
     Ok(())
 }
@@ -85,16 +87,14 @@ pub struct Context {
     metrics: Py<PyDict>,
     baggage: Option<Py<PyDict>>,
     span_links: Option<Py<PyList>>,
-    #[pyo3(get, set, name = "_is_remote")]
+    // The Python accessors of the next four fields are pymethods and not `#[pyo3(get, set)]`,
+    // so that they borrow through `py_lock` like every other method.
     pub is_remote: bool,
-    #[pyo3(get, set, name = "_reactivate")]
     pub reactivate: bool,
     // Child contexts point the otel_sampling_state_owner at the trace's
     // owning Context. This keeps pending propagation state visible across copies
     // without allocating a holder or storing control data in meta/metrics.
-    #[pyo3(get, set, name = "_otel_sampling_state_data")]
     pub otel_sampling_state_data: Option<f64>,
-    #[pyo3(get, set, name = "_otel_sampling_state_owner")]
     pub otel_sampling_state_owner: Option<Py<Context>>,
 }
 
@@ -116,16 +116,15 @@ impl Default for Context {
 }
 
 impl Context {
-    fn sampling_priority_f64(&mut self, py: Python<'_>) -> PyResult<Option<f64>> {
-        let metrics = self.get_metrics(py);
-        match metrics.get_item(SAMPLING_PRIORITY_KEY)? {
+    fn sampling_priority_f64(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        match Self::get_metrics(slf)?.get_item(SAMPLING_PRIORITY_KEY)? {
             Some(v) => Ok(Some(v.extract::<f64>()?)),
             None => Ok(None),
         }
     }
 
-    fn trace_flags(&mut self, py: Python<'_>) -> PyResult<u8> {
-        let meta = self.get_meta(py);
+    fn trace_flags(slf: &Bound<'_, Self>) -> PyResult<u8> {
+        let meta = Self::get_meta(slf)?;
         let inherited_flags = meta
             .get_item(W3C_TRACEPARENT_KEY)?
             .and_then(|value| value.extract::<String>().ok())
@@ -136,53 +135,67 @@ impl Context {
             })
             .unwrap_or(0)
             & 0x2;
-        let sampled = self
-            .sampling_priority_f64(py)?
+        let sampled = Self::sampling_priority_f64(slf)?
             .map(|priority| priority > 0.0)
             .unwrap_or(false) as u8;
         Ok(inherited_flags | sampled)
     }
 
-    fn effective_otel_sampling_state(slf: &Bound<'_, Self>) -> Option<f64> {
+    fn effective_otel_sampling_state(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
         let py = slf.py();
-        let owner = slf
-            .borrow()
-            .otel_sampling_state_owner
-            .as_ref()
-            .map(|owner| owner.clone_ref(py));
+        let (owner, own_state) = with_ref(slf, |this| {
+            (
+                this.otel_sampling_state_owner
+                    .as_ref()
+                    .map(|owner| owner.clone_ref(py)),
+                this.otel_sampling_state_data,
+            )
+        })?;
         match owner {
-            Some(owner) => owner.bind(py).borrow().otel_sampling_state_data,
-            None => slf.borrow().otel_sampling_state_data,
+            Some(owner) => with_ref(owner.bind(py), |owner| owner.otel_sampling_state_data),
+            None => Ok(own_state),
         }
     }
 
-    fn set_otel_sampling_state(slf: &Bound<'_, Self>, value: Option<f64>) {
+    /// Run `f` on the ot= sampling state, which the owner context stores for its copies.
+    fn with_otel_sampling_state<R>(
+        slf: &Bound<'_, Self>,
+        f: impl FnOnce(&mut Option<f64>) -> R,
+    ) -> PyResult<R> {
         let py = slf.py();
-        let owner = slf
-            .borrow()
-            .otel_sampling_state_owner
-            .as_ref()
-            .map(|owner| owner.clone_ref(py));
+        let owner = with_ref(slf, |this| {
+            this.otel_sampling_state_owner
+                .as_ref()
+                .map(|owner| owner.clone_ref(py))
+        })?;
+        let f = |this: &mut Self| f(&mut this.otel_sampling_state_data);
         match owner {
-            Some(owner) => owner.bind(py).borrow_mut().otel_sampling_state_data = value,
-            None => slf.borrow_mut().otel_sampling_state_data = value,
+            Some(owner) => with_mut(owner.bind(py), f),
+            None => with_mut(slf, f),
         }
     }
 
     fn materialize_otel_sampling_decision(slf: &Bound<'_, Self>) -> PyResult<()> {
-        let Some(sample_rate) = Self::effective_otel_sampling_state(slf) else {
+        // Fast path: a context without a pending state needs no exclusive borrow.
+        if Self::effective_otel_sampling_state(slf)?.is_none() {
             return Ok(());
-        };
+        }
 
         let py = slf.py();
-        let (trace_id, sampled, meta) = {
-            let mut this = slf.borrow_mut();
-            let sampled = this
-                .sampling_priority_f64(py)?
-                .map(|priority| priority > 0.0)
-                .unwrap_or(false);
-            (this.trace_id, sampled, this.get_meta(py))
+        // _publish_sampling_decision stores the state and the priority under the same borrow,
+        // so reading both here never sees half of a decision.
+        let metrics = Self::get_metrics(slf)?;
+        let (state, priority) = Self::with_otel_sampling_state(slf, |state| {
+            (*state, metrics.get_item(SAMPLING_PRIORITY_KEY))
+        })?;
+        let Some(sample_rate) = state else {
+            return Ok(());
         };
+        let sampled = match priority? {
+            Some(priority) => priority.extract::<f64>()? > 0.0,
+            None => false,
+        };
+        let (trace_id, meta) = with_ref(slf, |this| (this.trace_id, this.meta.bind(py).clone()))?;
         let probabilistic_decision = sample_rate >= 0.0;
         tracestate_helpers()?
             .materialize_otel_sampling_decision
@@ -198,8 +211,12 @@ impl Context {
                 },
                 probabilistic_decision,
             ))?;
-        Self::set_otel_sampling_state(slf, None);
-        Ok(())
+        // Keep a state that another thread stored while the decision was written to meta.
+        Self::with_otel_sampling_state(slf, |state| {
+            if *state == Some(sample_rate) {
+                *state = None;
+            }
+        })
     }
 
     fn build_tracestate(slf: &Bound<'_, Self>, parent_id: Option<u128>) -> PyResult<Vec<String>> {
@@ -219,14 +236,11 @@ impl Context {
             };
         }
 
-        let raw_tracestate = {
-            let mut this = slf.borrow_mut();
-            this.get_meta(py)
-                .get_item(W3C_TRACESTATE_KEY)?
-                .map(|value| value.extract::<String>())
-                .transpose()?
-                .unwrap_or_default()
-        };
+        let raw_tracestate = Self::get_meta(slf)?
+            .get_item(W3C_TRACESTATE_KEY)?
+            .map(|value| value.extract::<String>())
+            .transpose()?
+            .unwrap_or_default();
         if raw_tracestate.is_empty() {
             return Ok(if dd_list_member.is_empty() {
                 Vec::new()
@@ -263,15 +277,20 @@ impl Context {
     ) -> PyResult<Py<Self>> {
         let py = slf.py();
 
-        let mut this = slf.try_borrow_mut()?;
-        let meta = this.get_meta(py).unbind();
-        let metrics = this.get_metrics(py).unbind();
-        let baggage = Some(this.get_baggage(py).unbind());
-        let otel_sampling_state_owner = Some(match &this.otel_sampling_state_owner {
-            Some(owner) => owner.clone_ref(py),
-            None => slf.clone().unbind(),
-        });
-        drop(this);
+        let (meta, metrics, baggage, otel_sampling_state_owner) = with_mut(slf, |this| {
+            (
+                this.meta.clone_ref(py),
+                this.metrics.clone_ref(py),
+                this.baggage
+                    .get_or_insert_with(|| PyDict::new(py).unbind())
+                    .clone_ref(py),
+                this.otel_sampling_state_owner
+                    .as_ref()
+                    .map(|owner| owner.clone_ref(py)),
+            )
+        })?;
+        let otel_sampling_state_owner =
+            Some(otel_sampling_state_owner.unwrap_or_else(|| slf.clone().unbind()));
         let span_links = Some(PyList::empty(py).unbind());
 
         Py::new(
@@ -281,7 +300,7 @@ impl Context {
                 span_id,
                 meta,
                 metrics,
-                baggage,
+                baggage: Some(baggage),
                 span_links,
                 is_remote: false,
                 reactivate: false,
@@ -387,112 +406,173 @@ impl Context {
 
     #[getter]
     #[inline(always)]
-    fn get_trace_id(&self) -> Option<u128> {
-        self.trace_id
+    fn get_trace_id(slf: &Bound<'_, Self>) -> PyResult<Option<u128>> {
+        with_ref(slf, |this| this.trace_id)
     }
 
     #[setter]
     #[inline(always)]
-    fn set_trace_id(&mut self, value: Option<&Bound<'_, PyAny>>) {
-        match value {
-            None => self.trace_id = None,
-            Some(_) => {
-                if let Some(id) = extract_trace_id(value) {
-                    self.trace_id = Some(id);
-                }
-            }
-        }
+    fn set_trace_id(slf: &Bound<'_, Self>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let trace_id = match value {
+            None => None,
+            // An invalid value leaves the current id in place.
+            Some(_) => match extract_trace_id(value) {
+                Some(id) => Some(id),
+                None => return Ok(()),
+            },
+        };
+        with_mut(slf, |this| this.trace_id = trace_id)
     }
 
     #[getter]
     #[inline(always)]
-    fn get_span_id(&self) -> Option<u128> {
-        self.span_id
+    fn get_span_id(slf: &Bound<'_, Self>) -> PyResult<Option<u128>> {
+        with_ref(slf, |this| this.span_id)
     }
 
     #[setter]
     #[inline(always)]
-    fn set_span_id(&mut self, value: Option<&Bound<'_, PyAny>>) {
-        match value {
-            None => self.span_id = None,
-            Some(_) => {
-                if let Some(id) = extract_span_id(value) {
-                    self.span_id = Some(id);
-                }
-            }
-        }
+    fn set_span_id(slf: &Bound<'_, Self>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let span_id = match value {
+            None => None,
+            // An invalid value leaves the current id in place.
+            Some(_) => match extract_span_id(value) {
+                Some(id) => Some(id),
+                None => return Ok(()),
+            },
+        };
+        with_mut(slf, |this| this.span_id = span_id)
     }
 
     #[getter(_meta)]
     #[inline(always)]
-    pub(crate) fn get_meta<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyDict> {
-        self.meta.bind(py).clone()
+    pub(crate) fn get_meta<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        with_ref(slf, |this| this.meta.bind(slf.py()).clone())
     }
 
     #[setter(_meta)]
     #[inline(always)]
-    fn set_meta(&mut self, value: &Bound<'_, PyDict>) {
-        self.meta = value.clone().unbind();
+    fn set_meta(slf: &Bound<'_, Self>, value: &Bound<'_, PyDict>) -> PyResult<()> {
+        let value = value.clone().unbind();
+        // Drop the replaced dict after the borrow ends: it can run finalizers.
+        with_mut(slf, |this| std::mem::replace(&mut this.meta, value)).map(drop)
     }
 
     #[getter(_metrics)]
     #[inline(always)]
-    fn get_metrics<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyDict> {
-        self.metrics.bind(py).clone()
+    fn get_metrics<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        with_ref(slf, |this| this.metrics.bind(slf.py()).clone())
     }
 
     #[setter(_metrics)]
     #[inline(always)]
-    fn set_metrics(&mut self, value: &Bound<'_, PyDict>) {
-        self.metrics = value.clone().unbind();
+    fn set_metrics(slf: &Bound<'_, Self>, value: &Bound<'_, PyDict>) -> PyResult<()> {
+        let value = value.clone().unbind();
+        with_mut(slf, |this| std::mem::replace(&mut this.metrics, value)).map(drop)
     }
 
     #[getter(_baggage)]
     #[inline(always)]
-    fn get_baggage<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyDict> {
-        self.baggage
-            .get_or_insert_with(|| PyDict::new(py).unbind())
-            .bind(py)
-            .clone()
+    fn get_baggage<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        with_mut(slf, |this| {
+            this.baggage
+                .get_or_insert_with(|| PyDict::new(py).unbind())
+                .bind(py)
+                .clone()
+        })
     }
 
     #[setter(_baggage)]
     #[inline(always)]
-    fn set_baggage(&mut self, value: &Bound<'_, PyDict>) {
-        self.baggage = Some(value.clone().unbind());
+    fn set_baggage(slf: &Bound<'_, Self>, value: &Bound<'_, PyDict>) -> PyResult<()> {
+        let value = Some(value.clone().unbind());
+        with_mut(slf, |this| std::mem::replace(&mut this.baggage, value)).map(drop)
     }
 
     #[getter(_span_links)]
     #[inline(always)]
-    fn get_span_links<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyList> {
-        self.span_links
-            .get_or_insert_with(|| PyList::empty(py).unbind())
-            .bind(py)
-            .clone()
+    fn get_span_links<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
+        let py = slf.py();
+        with_mut(slf, |this| {
+            this.span_links
+                .get_or_insert_with(|| PyList::empty(py).unbind())
+                .bind(py)
+                .clone()
+        })
     }
 
     #[setter(_span_links)]
     #[inline(always)]
-    fn set_span_links(&mut self, value: &Bound<'_, PyList>) {
-        self.span_links = Some(value.clone().unbind());
+    fn set_span_links(slf: &Bound<'_, Self>, value: &Bound<'_, PyList>) -> PyResult<()> {
+        let value = Some(value.clone().unbind());
+        with_mut(slf, |this| std::mem::replace(&mut this.span_links, value)).map(drop)
+    }
+
+    #[getter(_is_remote)]
+    fn get_is_remote(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        with_ref(slf, |this| this.is_remote)
+    }
+
+    #[setter(_is_remote)]
+    fn set_is_remote(slf: &Bound<'_, Self>, value: bool) -> PyResult<()> {
+        with_mut(slf, |this| this.is_remote = value)
+    }
+
+    #[getter(_reactivate)]
+    fn get_reactivate(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        with_ref(slf, |this| this.reactivate)
+    }
+
+    #[setter(_reactivate)]
+    fn set_reactivate(slf: &Bound<'_, Self>, value: bool) -> PyResult<()> {
+        with_mut(slf, |this| this.reactivate = value)
+    }
+
+    #[getter(_otel_sampling_state_data)]
+    fn get_otel_sampling_state_data(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_ref(slf, |this| this.otel_sampling_state_data)
+    }
+
+    #[setter(_otel_sampling_state_data)]
+    fn set_otel_sampling_state_data(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
+        with_mut(slf, |this| this.otel_sampling_state_data = value)
+    }
+
+    #[getter(_otel_sampling_state_owner)]
+    fn get_otel_sampling_state_owner(slf: &Bound<'_, Self>) -> PyResult<Option<Py<Context>>> {
+        let py = slf.py();
+        with_ref(slf, |this| {
+            this.otel_sampling_state_owner
+                .as_ref()
+                .map(|owner| owner.clone_ref(py))
+        })
+    }
+
+    #[setter(_otel_sampling_state_owner)]
+    fn set_otel_sampling_state_owner(
+        slf: &Bound<'_, Self>,
+        value: Option<Py<Context>>,
+    ) -> PyResult<()> {
+        with_mut(slf, |this| {
+            std::mem::replace(&mut this.otel_sampling_state_owner, value)
+        })
+        .map(drop)
     }
 
     #[getter]
     pub(crate) fn get_sampling_priority<'py>(
-        &mut self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let metrics = self.get_metrics(py);
-        metrics.get_item(SAMPLING_PRIORITY_KEY)
+        Self::get_metrics(slf)?.get_item(SAMPLING_PRIORITY_KEY)
     }
 
     #[setter]
     fn set_sampling_priority(
-        &mut self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         value: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let metrics = self.get_metrics(py);
+        let metrics = Self::get_metrics(slf)?;
         match value {
             None => del_item_if_present(&metrics, SAMPLING_PRIORITY_KEY)?,
             Some(v) => metrics.set_item(SAMPLING_PRIORITY_KEY, v)?,
@@ -501,14 +581,13 @@ impl Context {
     }
 
     #[getter]
-    fn get_dd_origin<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let meta = self.get_meta(py);
-        meta.get_item(ORIGIN_KEY)
+    fn get_dd_origin<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        Self::get_meta(slf)?.get_item(ORIGIN_KEY)
     }
 
     #[setter]
-    fn set_dd_origin(&mut self, py: Python<'_>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-        let meta = self.get_meta(py);
+    fn set_dd_origin(slf: &Bound<'_, Self>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let meta = Self::get_meta(slf)?;
         match value {
             None => del_item_if_present(&meta, ORIGIN_KEY)?,
             Some(v) => meta.set_item(ORIGIN_KEY, v)?,
@@ -517,8 +596,8 @@ impl Context {
     }
 
     #[getter]
-    fn get_dd_user_id(&mut self, py: Python<'_>) -> PyResult<Option<String>> {
-        let meta = self.get_meta(py);
+    fn get_dd_user_id(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
+        let meta = Self::get_meta(slf)?;
         let Some(item) = meta.get_item(USER_ID_KEY)? else {
             return Ok(None);
         };
@@ -534,8 +613,8 @@ impl Context {
     }
 
     #[setter]
-    fn set_dd_user_id(&mut self, py: Python<'_>, value: Option<&str>) -> PyResult<()> {
-        let meta = self.get_meta(py);
+    fn set_dd_user_id(slf: &Bound<'_, Self>, value: Option<&str>) -> PyResult<()> {
+        let meta = Self::get_meta(slf)?;
         match value {
             None => del_item_if_present(&meta, USER_ID_KEY)?,
             Some(v) => meta.set_item(USER_ID_KEY, BASE64.encode(v.as_bytes()))?,
@@ -545,31 +624,34 @@ impl Context {
 
     #[getter]
     #[allow(non_snake_case)]
-    fn get__trace_id_64bits(&self) -> Option<u128> {
-        self.trace_id.map(|t| t & MAX_UINT_64BITS)
+    fn get__trace_id_64bits(slf: &Bound<'_, Self>) -> PyResult<Option<u128>> {
+        with_ref(slf, |this| this.trace_id.map(|t| t & MAX_UINT_64BITS))
     }
 
     #[getter]
     #[allow(non_snake_case)]
-    fn get__trace_flags(&mut self, py: Python<'_>) -> PyResult<u8> {
-        self.trace_flags(py)
+    fn get__trace_flags(slf: &Bound<'_, Self>) -> PyResult<u8> {
+        Self::trace_flags(slf)
     }
 
     #[getter]
     #[allow(non_snake_case)]
-    fn get__traceflags(&mut self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!("{:02x}", self.trace_flags(py)?))
+    fn get__traceflags(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(format!("{:02x}", Self::trace_flags(slf)?))
     }
 
     #[getter]
     #[allow(non_snake_case)]
-    fn get__traceparent(&mut self, py: Python<'_>) -> PyResult<String> {
-        let meta = self.get_meta(py);
+    fn get__traceparent(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let py = slf.py();
+        let (meta, trace_id, span_id) = with_ref(slf, |this| {
+            (this.meta.bind(py).clone(), this.trace_id, this.span_id)
+        })?;
         let tp: Option<String> = meta
             .get_item(W3C_TRACEPARENT_KEY)?
             .map(|v| v.extract::<String>())
             .transpose()?;
-        let (Some(trace_id), Some(span_id)) = (self.trace_id, self.span_id) else {
+        let (Some(trace_id), Some(span_id)) = (trace_id, span_id) else {
             return Ok(tp.unwrap_or_default());
         };
         let trace_id_hex = match tp.as_deref() {
@@ -580,7 +662,7 @@ impl Context {
             "00-{}-{:016x}-{:02x}",
             trace_id_hex,
             span_id,
-            self.trace_flags(py)?
+            Self::trace_flags(slf)?
         ))
     }
 
@@ -633,50 +715,50 @@ impl Context {
         sample_rate: f64,
         probabilistic_decision: bool,
     ) -> PyResult<()> {
-        Self::set_otel_sampling_state(
-            slf,
-            Some(if probabilistic_decision && sample_rate > 0.0 {
-                sample_rate
-            } else {
-                -1.0
-            }),
-        );
-        let py = slf.py();
-        let metrics = slf.borrow_mut().get_metrics(py);
-        match sampling_priority {
-            Some(priority) => metrics.set_item(SAMPLING_PRIORITY_KEY, priority)?,
-            None => del_item_if_present(&metrics, SAMPLING_PRIORITY_KEY)?,
-        }
-        Ok(())
+        let otel_sampling_state = if probabilistic_decision && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            -1.0
+        };
+        let metrics = Self::get_metrics(slf)?;
+        // Holds the replaced priority, so that it is dropped after the borrow below ends.
+        let _replaced = metrics.get_item(SAMPLING_PRIORITY_KEY)?;
+        // The priority is stored under the borrow that guards the ot= state, so that a
+        // concurrent tracestate reader sees both parts of the decision or neither.
+        Self::with_otel_sampling_state(slf, |state| {
+            *state = Some(otel_sampling_state);
+            match sampling_priority {
+                Some(priority) => metrics.set_item(SAMPLING_PRIORITY_KEY, priority),
+                None => del_item_if_present(&metrics, SAMPLING_PRIORITY_KEY),
+            }
+        })?
     }
 
     fn set_baggage_item(
-        &mut self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         key: &str,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        self.get_baggage(py).set_item(key, value)
+        Self::get_baggage(slf)?.set_item(key, value)
     }
 
     fn get_baggage_item<'py>(
-        &mut self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         key: &str,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
-        self.get_baggage(py).get_item(key)
+        Self::get_baggage(slf)?.get_item(key)
     }
 
-    fn get_all_baggage_items<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyDict> {
-        self.get_baggage(py)
+    fn get_all_baggage_items<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        Self::get_baggage(slf)
     }
 
-    fn remove_baggage_item(&mut self, py: Python<'_>, key: &str) -> PyResult<()> {
-        del_item_if_present(&self.get_baggage(py), key)
+    fn remove_baggage_item(slf: &Bound<'_, Self>, key: &str) -> PyResult<()> {
+        del_item_if_present(&Self::get_baggage(slf)?, key)
     }
 
-    fn remove_all_baggage_items(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.get_baggage(py).clear();
+    fn remove_all_baggage_items(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Self::get_baggage(slf)?.clear();
         Ok(())
     }
 
@@ -705,22 +787,22 @@ impl Context {
         value: &Bound<'py, PyAny>,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let (trace_id, span_id, meta, metrics, new_baggage, otel_sampling_state_owner);
-        {
-            let mut this = slf.borrow_mut();
-            let baggage = this.get_baggage(py);
-            new_baggage = baggage.copy()?;
-            new_baggage.set_item(key, value)?;
-            meta = this.get_meta(py);
-            metrics = this.get_metrics(py);
-            trace_id = this.trace_id;
-            span_id = this.span_id;
-            otel_sampling_state_owner = this
-                .otel_sampling_state_owner
-                .as_ref()
-                .map(|owner| owner.clone_ref(py))
-                .unwrap_or_else(|| slf.clone().unbind());
-        }
+        let new_baggage = Self::get_baggage(slf)?.copy()?;
+        new_baggage.set_item(key, value)?;
+        let (trace_id, span_id, meta, metrics, otel_sampling_state_owner) =
+            with_ref(slf, |this| {
+                (
+                    this.trace_id,
+                    this.span_id,
+                    this.meta.clone_ref(py),
+                    this.metrics.clone_ref(py),
+                    this.otel_sampling_state_owner
+                        .as_ref()
+                        .map(|owner| owner.clone_ref(py)),
+                )
+            })?;
+        let otel_sampling_state_owner =
+            otel_sampling_state_owner.unwrap_or_else(|| slf.clone().unbind());
         let cls = slf.get_type();
         let kwargs = PyDict::new(py);
         kwargs.set_item("trace_id", trace_id)?;
@@ -747,50 +829,40 @@ impl Context {
     // Span.context builds one such copy per child span -- so equality here means
     // "same trace-level state", not "same span".
     fn __eq__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let py = slf.py();
         if !other.is_instance_of::<Self>() {
             return Ok(false);
         }
         let other = other.cast::<Self>()?;
 
-        if slf.borrow().trace_id != other.borrow().trace_id {
+        if with_ref(slf, |this| this.trace_id)? != with_ref(other, |that| that.trace_id)? {
             return Ok(false);
         }
-        let self_meta = slf.borrow_mut().get_meta(py);
-        let other_meta = other.borrow_mut().get_meta(py);
-        if !self_meta.eq(other_meta)? {
+        if !Self::get_meta(slf)?.eq(Self::get_meta(other)?)? {
             return Ok(false);
         }
-        let self_metrics = slf.borrow_mut().get_metrics(py);
-        let other_metrics = other.borrow_mut().get_metrics(py);
-        if !self_metrics.eq(other_metrics)? {
+        if !Self::get_metrics(slf)?.eq(Self::get_metrics(other)?)? {
             return Ok(false);
         }
-        let self_span_links = slf.borrow_mut().get_span_links(py);
-        let other_span_links = other.borrow_mut().get_span_links(py);
-        if !self_span_links.eq(other_span_links)? {
+        if !Self::get_span_links(slf)?.eq(Self::get_span_links(other)?)? {
             return Ok(false);
         }
-        let self_baggage = slf.borrow_mut().get_baggage(py);
-        let other_baggage = other.borrow_mut().get_baggage(py);
-        if !self_baggage.eq(other_baggage)? {
+        if !Self::get_baggage(slf)?.eq(Self::get_baggage(other)?)? {
             return Ok(false);
         }
-        Ok(slf.borrow().is_remote == other.borrow().is_remote
-            && Self::effective_otel_sampling_state(slf)
-                == Self::effective_otel_sampling_state(other))
+        Ok(
+            with_ref(slf, |this| this.is_remote)? == with_ref(other, |that| that.is_remote)?
+                && Self::effective_otel_sampling_state(slf)?
+                    == Self::effective_otel_sampling_state(other)?,
+        )
     }
 
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let py = slf.py();
-        let (trace_id, span_id, is_remote) = {
-            let this = slf.borrow();
-            (this.trace_id, this.span_id, this.is_remote)
-        };
-        let meta = slf.borrow_mut().get_meta(py);
-        let metrics = slf.borrow_mut().get_metrics(py);
-        let span_links = slf.borrow_mut().get_span_links(py);
-        let baggage = slf.borrow_mut().get_baggage(py);
+        let (trace_id, span_id, is_remote) =
+            with_ref(slf, |this| (this.trace_id, this.span_id, this.is_remote))?;
+        let meta = Self::get_meta(slf)?;
+        let metrics = Self::get_metrics(slf)?;
+        let span_links = Self::get_span_links(slf)?;
+        let baggage = Self::get_baggage(slf)?;
         Ok(format!(
             "Context(trace_id={}, span_id={}, _meta={}, _metrics={}, _span_links={}, _baggage={}, _is_remote={})",
             trace_id.map_or_else(|| "None".to_string(), |v| v.to_string()),
@@ -803,45 +875,64 @@ impl Context {
         ))
     }
 
-    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
-        match self.trace_id {
+    fn __hash__(slf: &Bound<'_, Self>) -> PyResult<isize> {
+        let py = slf.py();
+        match with_ref(slf, |this| this.trace_id)? {
             Some(t) => t.into_pyobject(py).expect("u128 into_pyobject").hash(),
             None => py.None().bind(py).hash(),
         }
     }
 
-    fn __getstate__<'py>(slf: &Bound<'py, Self>) -> ContextState<'py> {
+    fn __getstate__<'py>(slf: &Bound<'py, Self>) -> PyResult<ContextState<'py>> {
         let py = slf.py();
-        let otel_sampling_state = Self::effective_otel_sampling_state(slf);
-        let mut this = slf.borrow_mut();
-        (
-            this.trace_id,
-            this.span_id,
-            this.get_meta(py),
-            this.get_metrics(py),
-            this.get_span_links(py),
-            this.get_baggage(py),
-            this.is_remote,
-            this.reactivate,
-            otel_sampling_state,
-        )
+        let otel_sampling_state = Self::effective_otel_sampling_state(slf)?;
+        let span_links = Self::get_span_links(slf)?;
+        let baggage = Self::get_baggage(slf)?;
+        with_ref(slf, |this| {
+            (
+                this.trace_id,
+                this.span_id,
+                this.meta.bind(py).clone(),
+                this.metrics.bind(py).clone(),
+                span_links,
+                baggage,
+                this.is_remote,
+                this.reactivate,
+                otel_sampling_state,
+            )
+        })
     }
 
-    fn __setstate__(&mut self, _py: Python<'_>, state: &Bound<'_, PyTuple>) -> PyResult<()> {
-        self.trace_id = state.get_item(0)?.extract()?;
-        self.span_id = state.get_item(1)?.extract()?;
-        self.meta = state.get_item(2)?.extract::<Bound<'_, PyDict>>()?.unbind();
-        self.metrics = state.get_item(3)?.extract::<Bound<'_, PyDict>>()?.unbind();
-        self.span_links = Some(state.get_item(4)?.extract::<Bound<'_, PyList>>()?.unbind());
-        self.baggage = Some(state.get_item(5)?.extract::<Bound<'_, PyDict>>()?.unbind());
-        self.is_remote = state.get_item(6)?.extract()?;
-        self.reactivate = state.get_item(7)?.extract()?;
-        self.otel_sampling_state_data = if state.len()? > 8 {
+    fn __setstate__(slf: &Bound<'_, Self>, state: &Bound<'_, PyTuple>) -> PyResult<()> {
+        let trace_id: Option<u128> = state.get_item(0)?.extract()?;
+        let span_id: Option<u128> = state.get_item(1)?.extract()?;
+        let meta = state.get_item(2)?.extract::<Bound<'_, PyDict>>()?.unbind();
+        let metrics = state.get_item(3)?.extract::<Bound<'_, PyDict>>()?.unbind();
+        let span_links = Some(state.get_item(4)?.extract::<Bound<'_, PyList>>()?.unbind());
+        let baggage = Some(state.get_item(5)?.extract::<Bound<'_, PyDict>>()?.unbind());
+        let is_remote: bool = state.get_item(6)?.extract()?;
+        let reactivate: bool = state.get_item(7)?.extract()?;
+        let otel_sampling_state_data: Option<f64> = if state.len()? > 8 {
             state.get_item(8)?.extract()?
         } else {
             None
         };
-        self.otel_sampling_state_owner = None;
+        // Dropping the replaced references can run finalizers, so it happens after the borrow.
+        let replaced = with_mut(slf, |this| {
+            this.trace_id = trace_id;
+            this.span_id = span_id;
+            this.is_remote = is_remote;
+            this.reactivate = reactivate;
+            this.otel_sampling_state_data = otel_sampling_state_data;
+            (
+                std::mem::replace(&mut this.meta, meta),
+                std::mem::replace(&mut this.metrics, metrics),
+                std::mem::replace(&mut this.span_links, span_links),
+                std::mem::replace(&mut this.baggage, baggage),
+                this.otel_sampling_state_owner.take(),
+            )
+        })?;
+        drop(replaced);
         Ok(())
     }
 
@@ -860,7 +951,7 @@ impl Context {
         Ok(())
     }
 
-    fn __clear__(&mut self) {
-        *self = Self::default();
+    fn __clear__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        with_mut(slf, std::mem::take).map(drop)
     }
 }

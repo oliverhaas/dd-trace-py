@@ -1,9 +1,14 @@
+# cython: freethreading_compatible=True
 # Generic msgpack packer for basic Python types.
 #
 # DEV: This module must not import anything from ddtrace: it is meant to be built outside of
 # dd-trace-py (as part of the ddtrace-native package). Trace-specific encoders live in _encoding.
 from cpython cimport *
 from cpython.bytearray cimport PyByteArray_CheckExact
+
+
+cdef extern from *:
+    bint FREE_THREADED "CYTHON_COMPILING_IN_CPYTHON_FREETHREADING"
 
 
 cdef extern from "pack.h":
@@ -109,6 +114,9 @@ cdef class Packer(object):
                 dval = o
                 ret = msgpack_pack_double(&self.pk, dval)
             elif PyBytesLike_CheckExact(o):
+                if FREE_THREADED and PyByteArray_CheckExact(o):
+                    # Another thread can resize the bytearray and free the buffer that rawval points to.
+                    o = bytes(o)
                 L = len(o)
                 if L > ITEM_LIMIT:
                     PyErr_Format(ValueError, b"%.200s object is too large", Py_TYPE(o).tp_name)
@@ -133,7 +141,8 @@ cdef class Packer(object):
                         rawval = o
                         ret = msgpack_pack_raw_body(&self.pk, rawval, L)
             elif PyDict_CheckExact(o):
-                d = <dict>o
+                # Pack a copy so that the map header and the entries agree while another thread changes the dict.
+                d = (<dict>o).copy() if FREE_THREADED else <dict>o
                 L = len(d)
                 if L > ITEM_LIMIT:
                     o = f"Dictionary is too large {L}"
@@ -148,6 +157,9 @@ cdef class Packer(object):
                         if ret != 0:
                             break
             elif PyList_CheckExact(o):
+                if FREE_THREADED:
+                    # Pack a copy so that the array header and the items agree while another thread changes the list.
+                    o = (<list>o).copy()
                 L = Py_SIZE(o)
                 if L > ITEM_LIMIT:
                     o = f"List is too large {L}"

@@ -1,4 +1,5 @@
 use crate::context::Context;
+use crate::py_lock::with_ref;
 use crate::span::SpanData;
 use libdd_otel_thread_ctx::linux::OwnedThreadContext;
 use pyo3::prelude::*;
@@ -17,9 +18,7 @@ fn update_thread_context(trace_id: u128, span_id: u64, trace_flags: u8, local_ro
 
 fn trace_flags(context: &Bound<'_, Context>) -> PyResult<u8> {
     let priority = if context.is_exact_instance_of::<Context>() {
-        context
-            .try_borrow_mut()?
-            .get_sampling_priority(context.py())?
+        Context::get_sampling_priority(context)?
     } else {
         Some(context.getattr("sampling_priority")?)
     };
@@ -30,29 +29,30 @@ fn trace_flags(context: &Bound<'_, Context>) -> PyResult<u8> {
 }
 
 fn update_from_span(span: &Bound<'_, SpanData>) -> PyResult<()> {
-    let local_root = span
-        .try_borrow()?
-        ._local_root
-        .as_ref()
-        .map(|root| root.bind(span.py()).clone())
-        .unwrap_or_else(|| span.clone());
+    let py = span.py();
+    let (local_root, trace_id, span_id) = with_ref(span, |s| {
+        (
+            s._local_root.as_ref().map(|root| root.clone_ref(py)),
+            s.trace_id,
+            s.span_id,
+        )
+    })?;
+    let local_root = local_root.map_or_else(|| span.clone(), |root| root.into_bound(py));
     let context = SpanData::get_context(&local_root)?;
     let trace_flags = trace_flags(&context)?;
-    let local_root_span_id = local_root.try_borrow()?.span_id;
-    let span = span.try_borrow()?;
-    update_thread_context(span.trace_id, span.span_id, trace_flags, local_root_span_id);
+    let local_root_span_id = with_ref(&local_root, |root| root.span_id)?;
+    update_thread_context(trace_id, span_id, trace_flags, local_root_span_id);
     Ok(())
 }
 
 fn update_from_context(context: &Bound<'_, Context>) -> PyResult<()> {
     let trace_flags = trace_flags(context)?;
-    let context = context.try_borrow()?;
-    let Some(trace_id) = context.trace_id.filter(|trace_id| *trace_id != 0) else {
+    let (trace_id, span_id) = with_ref(context, |c| (c.trace_id, c.span_id))?;
+    let Some(trace_id) = trace_id.filter(|trace_id| *trace_id != 0) else {
         OwnedThreadContext::detach();
         return Ok(());
     };
-    let Some(span_id) = context
-        .span_id
+    let Some(span_id) = span_id
         .filter(|span_id| *span_id != 0)
         .and_then(|span_id| u64::try_from(span_id).ok())
     else {

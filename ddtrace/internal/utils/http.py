@@ -294,13 +294,15 @@ _W3C_DD_LIST_MEMBER_RESERVED_LEN = len("dd=") + len(f"{W3C_TRACESTATE_PARENT_ID_
 def w3c_get_dd_list_member(context):
     # Context -> str
     tags = []
-    if context.sampling_priority is not None:
-        tags.append(f"{W3C_TRACESTATE_SAMPLING_PRIORITY_KEY}:{context.sampling_priority}")
-    if context.dd_origin:
+    sampling_priority = context.sampling_priority
+    if sampling_priority is not None:
+        tags.append(f"{W3C_TRACESTATE_SAMPLING_PRIORITY_KEY}:{sampling_priority}")
+    origin = context.dd_origin
+    if origin:
         tags.append(
             "{}:{}".format(
                 W3C_TRACESTATE_ORIGIN_KEY,
-                w3c_encode_tag((_W3C_TRACESTATE_INVALID_CHARS_REGEX_VALUE, "_", context.dd_origin)),
+                w3c_encode_tag((_W3C_TRACESTATE_INVALID_CHARS_REGEX_VALUE, "_", origin)),
             )
         )
 

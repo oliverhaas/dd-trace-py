@@ -1,0 +1,5 @@
+---
+fixes:
+  - |
+    profiling: Fixes an issue where Remote Configuration could start the profiler on a platform
+    where profiling is not supported.

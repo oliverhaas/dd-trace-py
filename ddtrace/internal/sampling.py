@@ -272,9 +272,8 @@ def _set_sampling_tags(
     priorities = SAMPLING_MECHANISM_TO_PRIORITIES[mechanism]
     priority_index = _KEEP_PRIORITY_INDEX if sampled else _REJECT_PRIORITY_INDEX
 
-    # Injection treats a non-None sampling priority as the publication marker for the
-    # complete decision. Publish the deferred ot= state and priority together in one native call,
-    # which does not release the GIL, so concurrent branches cannot observe a partial decision.
+    # Injection treats a non-None sampling priority as the publication marker for the complete decision.
+    # One native call stores the ot= state and the priority, so a reader never observes a partial decision.
     span.context._publish_sampling_decision(priorities[priority_index], sample_rate, probabilistic_decision)
 
 

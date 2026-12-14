@@ -113,6 +113,8 @@ DOWNLOAD_INITIAL_DELAY = float(os.getenv("DD_DOWNLOAD_INITIAL_DELAY", "1.0"))
 DOWNLOAD_MAX_DELAY = float(os.getenv("DD_DOWNLOAD_MAX_DELAY", "120"))
 
 IS_PYSTON = hasattr(sys, "pyston_version_info")
+# Free-threaded CPython build (3.13t and later).
+IS_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 IS_EDITABLE = False  # Set to True if the package is being installed in editable mode
 
 NATIVE_CRATE = HERE / "src" / "native"
@@ -354,9 +356,15 @@ def is_64_bit_python():
     return sys.maxsize > (1 << 32)
 
 
+# The profiler's native collectors do not support free-threaded builds yet.
+BUILD_NATIVE_PROFILER = (
+    CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16) and not IS_FREE_THREADED
+)
+
 rust_features = ["stats"]
 if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
-    rust_features.append("profiling")
+    if BUILD_NATIVE_PROFILER:
+        rust_features.append("profiling")
     if not SERVERLESS_BUILD:
         rust_features.append("crashtracker")
 if not SERVERLESS_BUILD:
@@ -977,7 +985,7 @@ class CustomBuildExt(build_ext):
             self.build_rust()
 
         # Build libdd_wrapper before building other extensions that depend on it
-        if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
+        if BUILD_NATIVE_PROFILER:
             with _time_phase("build_libdd_wrapper"):
                 self.build_libdd_wrapper()
 
@@ -1874,7 +1882,7 @@ if not IS_PYSTON:
             CMakeExtension("ddtrace.appsec._iast._taint_tracking._native", source_dir=IAST_DIR, optional=False)
         )
 
-    if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
+    if BUILD_NATIVE_PROFILER:
         # Memory profiler now uses CMake to support Abseil dependency
         MEMALLOC_DIR = HERE / "ddtrace" / "profiling" / "collector"
         memalloc_cmake_args = []
@@ -1962,7 +1970,7 @@ if os.getenv("DD_CYTHONIZE", "1").lower() in ("1", "yes", "on", "true"):
             ),
         ]
 
-        if sys.version_info < (3, 16):
+        if sys.version_info < (3, 16) and not IS_FREE_THREADED:
             _cython_sources += [
                 CythonExtension(
                     "ddtrace.profiling._threading",
@@ -2038,7 +2046,7 @@ setup(
         "ddtrace.appsec.sca": ["_cve_data.json"],
         "ddtrace.internal": ["third-party.tar.gz"],
         "ddtrace.internal.datadog.profiling": (
-            ["libdd_wrapper*.*"]
+            (["libdd_wrapper*.*"] if BUILD_NATIVE_PROFILER else [])
             + (["libdd_heap_gotter*.so", "libdd_heap_gotter*.dylib"] if BUILD_NATIVE_HEAP_GOTTER else [])
         ),
     },

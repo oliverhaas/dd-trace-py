@@ -283,10 +283,11 @@ class _DatadogMultiHeader:
         sampling_priority = span_context.sampling_priority
         # Propagate priority only if defined
         if sampling_priority is not None:
-            headers[HTTP_HEADER_SAMPLING_PRIORITY] = str(span_context.sampling_priority)
+            headers[HTTP_HEADER_SAMPLING_PRIORITY] = str(sampling_priority)
         # Propagate origin only if defined
-        if span_context.dd_origin is not None:
-            headers[HTTP_HEADER_ORIGIN] = ensure_text(span_context.dd_origin)
+        origin = span_context.dd_origin
+        if origin is not None:
+            headers[HTTP_HEADER_ORIGIN] = ensure_text(origin)
 
         if not config._x_datadog_tags_enabled:
             span_context._meta["_dd.propagation_error"] = "disabled"
@@ -901,9 +902,9 @@ class _TraceContext:
                 headers[_HTTP_HEADER_TRACESTATE] = w3c_tracestate_add_p(
                     span_context._tracestate, span_context.span_id or 0
                 )
-            elif LAST_DD_PARENT_ID_KEY in span_context._meta:
+            elif (last_parent_id := span_context._meta.get(LAST_DD_PARENT_ID_KEY)) is not None:
                 # Datadog Span is not active, propagate the last datadog span_id
-                span_id = int(span_context._meta[LAST_DD_PARENT_ID_KEY], 16)
+                span_id = int(last_parent_id, 16)
                 headers[_HTTP_HEADER_TRACESTATE] = w3c_tracestate_add_p(span_context._tracestate, span_id)
             else:
                 headers[_HTTP_HEADER_TRACESTATE] = span_context._tracestate
@@ -990,18 +991,18 @@ class _BaggageHeader:
         header the caller already set. So the extra items survive truncation and win on a key
         collision, and the caller's members are kept instead of replaced.
         """
-        # The merge iterates the trace-shared _baggage, which another thread can mutate, so it stays
-        # inside the guard: baggage propagation is best-effort and must never fail the request.
+        # Baggage propagation is best-effort and must never fail the request. The trace-shared
+        # _baggage is copied before iterating because another thread can change it.
         try:
             existing_key: Optional[str] = None
             caller_members: list[str] = []
             if extra_items:
                 merged = {k: v for k, v in extra_items.items() if v is not None}
-                merged.update((k, v) for k, v in span_context._baggage.items() if k not in extra_items)
+                merged.update((k, v) for k, v in span_context._baggage.copy().items() if k not in extra_items)
                 existing_key, caller_members = _BaggageHeader._caller_members(headers, extra_items, merged)
                 baggage_items = merged.items()
             else:
-                baggage_items = span_context._baggage.items()
+                baggage_items = span_context._baggage.copy().items()
             if not baggage_items and not caller_members:
                 if existing_key is not None:
                     # Only request-scoped members were left in the caller's header.
@@ -1295,8 +1296,8 @@ class HTTPPropagator:
             return
 
         if config._propagation_http_baggage_enabled is True and span_context._baggage is not None:
-            for key in span_context._baggage:
-                headers[_HTTP_BAGGAGE_PREFIX + key] = span_context._baggage[key]
+            for key, value in span_context._baggage.copy().items():
+                headers[_HTTP_BAGGAGE_PREFIX + key] = value
 
         if PROPAGATION_STYLE_DATADOG in config._propagation_style_inject:
             _DatadogMultiHeader._inject(span_context, headers)
