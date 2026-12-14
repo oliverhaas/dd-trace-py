@@ -87,9 +87,10 @@ def test_span_attributes_from_dict_that_another_thread_grows():
 
 
 def test_context_shared_by_threads():
-    """Child contexts built while other threads sample and inject share the trace's decision."""
+    """Child contexts and injected headers stay consistent while other threads sample and change the context."""
     parent = Span("parent")
     context = parent.context
+    context.set_baggage_item("account", "1")
     children: list[Span] = []
     carriers: list[dict[str, str]] = []
 
@@ -109,10 +110,15 @@ def test_context_shared_by_threads():
         _set_sampling_tags(parent, True, 0.1, mechanism, probabilistic_decision=True)
 
     def set_origin(n: int) -> None:
-        context.dd_origin = "synthetics" if n % 2 else "rum"
+        context.dd_origin = "synthetics" if n % 2 else None
 
-    assert _run_in_threads([child, child, inject, inject, sample, set_origin]) == []
+    def change_baggage(n: int) -> None:
+        context.set_baggage_item(f"key{n}", "value")
+        context.remove_baggage_item(f"key{n}")
+
+    assert _run_in_threads([child, child, inject, inject, sample, set_origin, change_baggage]) == []
     assert {carrier["x-datadog-parent-id"] for carrier in carriers} == {str(parent.span_id)}
+    assert all("account=1" in carrier.get("baggage", "").split(",") for carrier in carriers)
     assert {span.context.sampling_priority for span in children} == {USER_KEEP}
 
 
