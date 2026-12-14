@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Callable
 
+import msgpack
 import pytest
 
 from ddtrace.constants import AUTO_KEEP
@@ -128,6 +129,26 @@ def test_baggage_item_and_meta_struct_removed_by_several_threads():
     assert _run_in_threads([set_and_remove] * 4, 2000) == []
     assert context.get_baggage_item("key") is None
     assert span._get_meta_struct("key") is None
+
+
+def test_packb_containers_that_another_thread_changes():
+    items = list(range(8))
+    entries = {n: n for n in items}
+    packed: list[bytes] = []
+
+    def change(n: int) -> None:
+        items.append(n + 8)
+        entries[n + 8] = n + 8
+        del entries[items.pop(0)]
+
+    def pack(n: int) -> None:
+        packed.append(packb([items, entries]))
+
+    assert _run_in_threads([change, pack], 2000) == []
+    for data in packed:
+        for container in msgpack.unpackb(data, strict_map_key=False):
+            keys = list(container)
+            assert keys == list(range(keys[0], keys[0] + len(keys)))
 
 
 def test_span_finished_by_several_threads_runs_callbacks_once():
