@@ -356,9 +356,15 @@ def is_64_bit_python():
     return sys.maxsize > (1 << 32)
 
 
+# The profiler's native collectors do not support free-threaded builds yet.
+BUILD_NATIVE_PROFILER = (
+    CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16) and not IS_FREE_THREADED
+)
+
 rust_features = ["stats"]
 if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
-    rust_features.append("profiling")
+    if BUILD_NATIVE_PROFILER:
+        rust_features.append("profiling")
     if not SERVERLESS_BUILD:
         rust_features.append("crashtracker")
 if not SERVERLESS_BUILD:
@@ -979,7 +985,7 @@ class CustomBuildExt(build_ext):
             self.build_rust()
 
         # Build libdd_wrapper before building other extensions that depend on it
-        if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
+        if BUILD_NATIVE_PROFILER:
             with _time_phase("build_libdd_wrapper"):
                 self.build_libdd_wrapper()
 
@@ -1876,22 +1882,20 @@ if not IS_PYSTON:
             CMakeExtension("ddtrace.appsec._iast._taint_tracking._native", source_dir=IAST_DIR, optional=False)
         )
 
-    if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
+    if BUILD_NATIVE_PROFILER:
         # Memory profiler now uses CMake to support Abseil dependency
         MEMALLOC_DIR = HERE / "ddtrace" / "profiling" / "collector"
         memalloc_cmake_args = []
         if os.environ.get("DD_PROFILING_MEMALLOC_ASSERT_ON_REENTRY", "0") not in ("0", ""):
             memalloc_cmake_args.append("-DMEMALLOC_ASSERT_ON_REENTRY=ON")
-        # _memalloc_frame.h has #error on free-threaded builds; memalloc.py tolerates the missing module.
-        if not IS_FREE_THREADED:
-            ext_modules.append(
-                CMakeExtension(
-                    "ddtrace.profiling.collector._memalloc",
-                    source_dir=MEMALLOC_DIR,
-                    cmake_args=memalloc_cmake_args,
-                    optional=False,
-                )
+        ext_modules.append(
+            CMakeExtension(
+                "ddtrace.profiling.collector._memalloc",
+                source_dir=MEMALLOC_DIR,
+                cmake_args=memalloc_cmake_args,
+                optional=False,
             )
+        )
 
         ext_modules.append(
             CMakeExtension(
@@ -1966,7 +1970,7 @@ if os.getenv("DD_CYTHONIZE", "1").lower() in ("1", "yes", "on", "true"):
             ),
         ]
 
-        if sys.version_info < (3, 16):
+        if sys.version_info < (3, 16) and not IS_FREE_THREADED:
             _cython_sources += [
                 CythonExtension(
                     "ddtrace.profiling._threading",
@@ -2042,7 +2046,7 @@ setup(
         "ddtrace.appsec.sca": ["_cve_data.json"],
         "ddtrace.internal": ["third-party.tar.gz"],
         "ddtrace.internal.datadog.profiling": (
-            ["libdd_wrapper*.*"]
+            (["libdd_wrapper*.*"] if BUILD_NATIVE_PROFILER else [])
             + (["libdd_heap_gotter*.so", "libdd_heap_gotter*.dylib"] if BUILD_NATIVE_HEAP_GOTTER else [])
         ),
     },

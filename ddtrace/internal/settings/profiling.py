@@ -85,7 +85,7 @@ def _is_platform_supported() -> tuple[str, bool]:
         return ("profiling is not supported on 32-bit %s" % system, False)
     if sys.version_info >= (3, 16):
         return ("profiling is not yet supported on Python %d.%d" % sys.version_info[:2], False)
-    # The native collectors are not free-threading safe yet, and importing them re-enables the GIL.
+    # The native collectors are not free-threading safe yet, so free-threaded builds leave them out.
     if sysconfig.get_config_var("Py_GIL_DISABLED"):
         return ("profiling is not yet supported on free-threaded builds", False)
     return ("", True)
